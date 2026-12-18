@@ -1,181 +1,117 @@
-# NInfer-all
+# NInfer · NemoChonk-3090
 
-Run language models on your NVIDIA GPU, from Pascal to consumer Blackwell.
-**NInfer-all** is a C++/CUDA inference engine with OpenAI, Anthropic and llama.cpp APIs.
-Start with [8 GB of GPU memory](#supported-gpus) by keeping experts in RAM or on disk.
-On Linux and Windows, you can split supported models across up to eight GPUs.
+**High-throughput, lossless inference for `Mistral 5 Nano` (`NemoChonk-Nano-95B-A7B-Preview`) tuned specifically for a single 24 GB RTX 3090 (`sm_86`) and 32 GB system RAM.**
 
-[Documentation](https://iamwavecut.github.io/ninfer-all/docs/) · [Quick start](#quick-start) · [Choose a model](https://iamwavecut.github.io/ninfer-all/docs/choose.html) · [HTTP API](https://iamwavecut.github.io/ninfer-all/docs/serving.html) · [Troubleshooting](https://iamwavecut.github.io/ninfer-all/docs/troubleshooting.html)
+Forked from [iamwavecut/ninfer-all](https://github.com/iamwavecut/ninfer-all). Our focus is pushing real interactive and long-context (`256K`) decode speeds as high as possible on consumer 24 GB / 32 GB hardware **without sacrificing intelligence** (no dropping active experts, no quality-degrading KV/weight hacks past baseline perplexity).
 
-**Qwen4-35B-A3B reached 921.6 tokens/s on one RTX 5090 and 672.7 on one RTX 4090.**\*
-Both peaks came from writing Python tests after a 512-token prompt with GSQ-RCO IQ2_S weights,
-INT8 KV and six DFlash2 drafts. The best [three-task medians](https://iamwavecut.github.io/ninfer-all/docs/gpu-comparison.html#geforce-peaks)
-were **873.6** and **589.6 tokens/s**, respectively.
+> **Target hardware:** NVIDIA RTX 3090 (`24 GB` VRAM, Ampere `sm_86`) · `32 GB` system RAM (`~30.7 GiB` usable on Linux) · NVMe SSD  
+> **Target model:** `mistralai/NemoChonk-Nano-95B-A7B-Preview` (`MXFP4`, `95.2B` total / ~`7B` active, `28` routed MoE layers × `512` experts, top-10, `262,144` max context used here)
 
-\* The RTX 4090 used IQ4_NL in RAM for this speed test. The RTX 5090 used BF16 on disk.
-**Use the BF16 n-gram table for quality.** [Load it into system RAM](https://iamwavecut.github.io/ninfer-all/docs/qwen4-35b-a3b.html#the-n-gram-tables)
-if you can spare 38.15 GiB. Otherwise, keep the default disk mode. See the [quality results](https://iamwavecut.github.io/ninfer-all/docs/qwen4-validation.html#n-gram-table-quality).
+---
 
-<details>
-<summary><b>Qwen4 and Qwen3.8 on RTX 4090 and 5090</b> — peak and median decode speed with drafting on</summary>
+## Why 3090 + 32 GB RAM needs its own path
 
-![Drafter on. Best medians and single-request peaks after 512 and 32,768 prompt tokens on RTX 4090 and 5090.](docs/assets/geforce-peaks.svg)
+Running a 95B MXFP4 MoE model (`~58 GiB` v4 artifact on disk, `~45 GiB` of routed experts alone) on **24 GB VRAM + 32 GB RAM** hits a nasty memory squeeze that doesn't show up on 48 GB cards or 64–128 GB hosts:
 
-[Compare settings and tasks](https://iamwavecut.github.io/ninfer-all/docs/gpu-comparison.html#geforce-peaks) · [Compare GPUs from Pascal to Blackwell](https://iamwavecut.github.io/ninfer-all/docs/gpu-comparison.html#compare-gpus-without-drafts)
+1. **Both VRAM and RAM overflow:** `24 GB` VRAM holds only ~`35–38%` of routed experts, and `30.7 GiB` usable RAM cannot hold the entire ~`45 GiB` expert table alongside OS buffers and runtime state.
+2. **Naive pinning duplicates hot experts and thrashes NVMe:** Without disjoint VRAM/RAM placement and hot-slot locking, VRAM evictions spill back to disk (`157–208 GiB` of NVMe reads in a short 10-prompt bench).
+3. **Dense weights + static 256K KV starve the expert cache:** 12-bit/BF16 dense projections, a ~`1.2 GiB` output head, and a statically backed `1,366 MiB` 256K KV allocation steal gigabytes that should hold routed experts on GPU.
+4. **Decode kernel & CPU/GPU sync ceilings:** Register-spilled 6-bit unpacks, low-occupancy sparse down-projections (`latent=768`), and futex/mutex wakeups in the CPU expert pool limit both zero-miss compute speed and hybrid CPU+PCIe miss handling.
 
-</details>
+---
 
-## What's New
+## What we're doing & how it works
 
-- **2026-12-18** · Mistral 5 Nano [12-bit matrices](https://iamwavecut.github.io/ninfer-all/docs/mistral5.html#model-execution), [tool calls](https://iamwavecut.github.io/ninfer-all/docs/mistral5.html#prompts-and-generation), [KV formats](https://iamwavecut.github.io/ninfer-all/docs/mistral5.html#model-execution) and [expert parallelism](https://iamwavecut.github.io/ninfer-all/docs/mistral5.html#expert-parallelism).
-- **2026-12-17** · [Mistral 5 Nano Preview](https://iamwavecut.github.io/ninfer-all/docs/mistral5.html) in MXFP4, [Version 4 artifacts](https://iamwavecut.github.io/ninfer-all/docs/weight-conversion.html#write-and-repack-v4), [Swift Qwen4-35B-A3B](https://iamwavecut.github.io/ninfer-all/docs/recipes.html#swift-qwen4-35b-a3b) in IQ3_XXS and IQ4_XS, [smaller Qwen4 index keys](https://iamwavecut.github.io/ninfer-all/docs/flash-memory.html#pooled-index-keys), faster [Mistral 5 Nano](https://iamwavecut.github.io/ninfer-all/docs/mistral5.html#measurements), faster [disk experts](https://iamwavecut.github.io/ninfer-all/docs/expert-disk-reads.html#how-the-experts-are-read), faster [model switches](https://iamwavecut.github.io/ninfer-all/docs/performance.html#weight-loading), faster [tokenizer loading and encoding](https://iamwavecut.github.io/ninfer-all/docs/maintainer/qwen3_5-model.html#tokenization) for Gemma 4 and Qwen, and faster [Dexter INT8](https://iamwavecut.github.io/ninfer-all/docs/dexter.html#int8-on-the-rtx-3060) on the RTX 3060 when the screen or cursor changes.
-- **2026-12-16** · [Qwen4-35B-A3B](https://iamwavecut.github.io/ninfer-all/docs/models.html#qwen4-35b-a3b) is available in NVIDIA’s NVFP4 and ISTA-DASLab’s GSQ-RCO Q3_K and Q4_K_S; the [KV cache](https://iamwavecut.github.io/ninfer-all/docs/memory.html#sealed-kv) can take 2 bits a value.
-- **2026-12-15** · [Chat setup](https://iamwavecut.github.io/ninfer-all/docs/maintainer/launcher-profiles.html) suggests models that fit your GPU.
-- **2026-12-14** · [DeepSeek-V4.1-Flash-1214](https://iamwavecut.github.io/ninfer-all/docs/deepseek-v41.html#deepseek-v41-flash-1214) is available with its own Engram table.
-- **2026-12-13** · Qwen4 and Flash-Next can [reuse image embeddings](https://iamwavecut.github.io/ninfer-all/docs/media.html#vision-embedding-cache) across requests.
-- **2026-12-12** · [Qwen4](https://iamwavecut.github.io/ninfer-all/docs/qwen4-performance.html#long-contexts-with-device-experts) generates tokens faster in long conversations.
-- **2026-12-10** · The [download and launch scripts](https://iamwavecut.github.io/ninfer-all/docs/maintainer/launcher-profiles.html) cover every published model.
-- **2026-12-08** · [Pascal GPUs](https://iamwavecut.github.io/ninfer-all/docs/build-linux.html#pascal-sm_60-sm_61) can run NInfer-all with CUDA 12.
-- **2026-12-07** · Qwen4 now ships with the [updated MTP block](https://iamwavecut.github.io/ninfer-all/docs/qwen4-35b-a3b.html#published-artifacts).
-- [Full changelog](./CHANGELOG)
+Our changes live as clean topic commits stacked on `iamwavecut/ninfer-all` `2026-12-18.8` (`b037463c9`):
+
+1. **Disjoint 32 GB RAM pinning + VRAM hot-expert lock (`--expert-lock`, PR 1 `f19a485ec`, refined in `b2632a8de`)**
+   - `order_pinned_experts` pins host experts in routing-profile order matching `ExpertDelivery::prime`'s exact tie-breaks, skipping the experts expected in VRAM so the `32 GB` host tier holds the *next* hottest tier instead of duplicating VRAM slots.
+   - `--expert-lock` pins profile-hot VRAM experts that have no host RAM copy (`Pending`, never victimized), cutting short-bench NVMe reads from `157 GiB` down to `8.7–19 GiB` with zero arithmetic change.
+2. **Load-time 6/8-bit dense & Q6 output head (`--dense-bits mixed --lm-head-q6`, PR 2 `3b5e0162b` + `b2632a8de`)**
+   - Re-quantizes non-expert matrices directly from the v4 artifact at load into compact 32-weight block row layouts and immediately drops source BF16 host memory (zero host overcommit).
+   - `mixed` keeps GDN mixers, DSA indexers, and MTP linear at 8-bit while packing dense, shared MLP, latent, and attention projections (plus `output/weight` with `--lm-head-q6`, freeing another `576 MiB`) at 6-bit — increasing GPU expert capacity without hurting perplexity.
+3. **Ampere `sm_86` decode & hybrid CPU/GPU speedups (`7dec020b0`)**
+   - Rewrote the 6-bit `Columns<3>` loader (`projection.cu`) to use aligned `uint2` loads with hardware `__funnelshift_r` extraction and tuned `__launch_bounds__`, eliminating register/stack spills (`2.5–3.8×` faster isolated dense projections — the largest single throughput win).
+   - Added a finer `Tile=16` (`64`-thread) narrow kernel (`experts.cu`) for sparse missing-expert down-projections, dropping one-pair down-projection latency from `32.1 µs` to `20.7 µs` across the 3090's 82 SMs.
+   - Removed `mutex_` / `condition_variable::notify_all()` syscalls on the spinning `CpuSpinPool` fast path (`56` futex wakes/token eliminated) and removed per-layer vector allocations in `CpuExperts::compute` decode calls (Ryzen 5 5500 computes ~50% of misses alongside PCIe DMA).
+4. **Adaptive 32K-step KV-to-expert lending (`--expert-cache-adaptive`, `2c90f3bed`)**
+   - Reserves the full `--max-context` virtual address range via `GrowableRegion` so CUDA Graphs remain valid, while backing physical KV memory in `32,768`-token increments.
+   - Unused KV suffix memory is lent to the elastic GPU expert cache (`4,982 → 5,518` total decode slots with `--lm-head-q6`), then recalled automatically in `32K` steps when longer prompts or restored contexts need it.
+5. **Agent-friendly prefix retention on 32 GB (`--expert-host-mib 26200 --host-cache-mib 512`)**
+   - Instead of disabling host KV caching (`0`), sets a tight `512 MiB` pinned host checkpoint store alongside `26,200 MiB` of pinned host experts so background tool/approval/cron calls do not wipe an active 15K–30K agent session's prefix state.
+
+---
+
+## Benchmarks & quality gate (RTX 3090 24 GB + Ryzen 5 5500 + 32 GB DDR4)
+
+Measured at **256K (`262,144`) context** on WaveCut's updated MXFP4 v4 artifact (`58G`), greedy decode, `2×400` token prompts + held-out prompts (`5,946`-token `ppl_big.txt` gate `<= 5.015`):
+
+| Build / Config | Context | Main bench | Held-out | Code | Slots | `ppl_big.txt` (Wide / Narrow) | Status |
+|---|---|---|---|---|---|---|---|
+| Stock `ninfer-all` `2026-12-17.4` | 64K / 500K | `20.36` / `15.18` | — | `12.2` (@500K) | 3,860 / 2,354 | `5.0030` | Superseded |
+| Stock `ninfer-all` `2026-12-18.8` (`b037463c9`) | 64K | `36.5` | `33.0` | — | 4,722 | `5.01516` | Baseline (`157 GiB` disk) |
+| PR 1 + PR 2 (`3b5e0162b`, `--dense-bits mixed`) | 256K | `52.5–53.3` | `52.3–53.1` | `40.7–44.6` | 4,981 | `5.01198` / `5.01233` | Validated |
+| **`opt/crank-3090` (`2c90f3bed`, `+ --lm-head-q6 --expert-cache-adaptive`)** | **256K** | **`71.36 tok/s`** | **`66.78 tok/s`** | **`59.20`** | **5,518** | **`5.01119` / `5.01128`** | Candidate (full suite running) |
+
+> **Rejected on 3090 + 32 GB (tested & discarded):**  
+> - **MTP (`--spec mtp`, 6 draft/min-p configs):** `41.2–46.0 tok/s` despite `52.8–75.3%` draft acceptance — verifying speculative tokens amplifies PCIe/NVMe expert miss transfers beyond what acceptance buys back.  
+> - **`--kv-dtype rk4v4`:** PPL rose to `5.023517`, failing our `<= 5.015` intelligence gate.
+
+---
+
+## Building for RTX 3090 (`sm_86`) on Linux
+
+Follow [`docs/build-linux.md`](docs/build-linux.md) with `-DCMAKE_CUDA_ARCHITECTURES=86`:
+
+```bash
+cmake -S . -B build-sm86 -G Ninja \
+  -DCMAKE_BUILD_TYPE=Release \
+  -DCMAKE_CUDA_COMPILER=/usr/local/cuda-13.3/bin/nvcc \
+  -DCMAKE_CUDA_ARCHITECTURES=86 \
+  -DNINFER_BUILD_APPS=ON
+cmake --build build-sm86 --parallel
+```
 
 > [!IMPORTANT]
-> ### Looking for long-term sponsors
-> I pay for this project's GPU rentals out of my own pocket: several hundred dollars a month
-> for prototyping, checks, tests, fixes, and everything else. I can't keep that up indefinitely.
-> If you or your company can provide steady funding or compute,
-> [get in touch](https://selit.ski/#contact) and we'll work out individual terms.
+> **Ubuntu CUDA 12/13 ABI trap:** If `/usr/lib/x86_64-linux-gnu/` still holds CUDA 12.x host libraries (`libcudart.so.12`, `libcublas.so.12`) alongside CUDA 13.3 headers, CMake may link `libcudart.so.12`. Because CUDA 13 changed `cudaDeviceProp`, the mixed linkage shifts struct fields (`multiProcessorCount` reads `1` SM instead of `82`, `sharedMemPerBlockOptin` reads `4 GiB`) and breaks route profiles and shared memory allocation. Pass explicit overrides pointing at `/usr/local/cuda-13.3/lib64/` (`CUDA_cudart_LIBRARY`, `CUDA_cudart_static_LIBRARY`, `CUDA_cublas_LIBRARY`, `CUDA_cublas_static_LIBRARY`, `CUDA_cublasLt_LIBRARY`, `CUDA_cublasLt_static_LIBRARY`, `CUDA_culibos_LIBRARY`) and verify with `ldd build-sm86/apps/ninfer-serve | grep cudart`.
 
-> [!NOTE]
-> **Like NInfer-all? Help it grow.**
->
-> Help keep local AI open, accessible, and independent of proprietary platforms.
->
-> - ⭐ Star this repository on GitHub.
-> - Recommend NInfer-all to friends and your local AI community.
-> - Share your setup or benchmarks on X, Reddit, or Discord.
-> - **Content creator?** Feature NInfer-all in your next video, article, or review.
-> - Help cover GPU costs through [GitHub Sponsors](https://github.com/sponsors/iamwavecut), crypto, or GPU cloud credits ([contact me](https://selit.ski/#contact)).
->
-> Every star, mention, and recommendation helps. Thank you!
+---
 
-## Quick start
+## Recommended 3090 + 32 GB launch config
 
-Run **Ternary Bonsai 2.5 27B PQ2_0** on a 24 GB GPU with [Docker](https://iamwavecut.github.io/ninfer-all/docs/docker.html).
-For a smaller card, [choose a model by GPU memory](#supported-gpus).
-Use `cuda12.9` for Pascal or Volta.
+Make sure `LimitMEMLOCK=infinity` (`ulimit -l unlimited`) is set so pinned host allocations succeed. Recommended OS settings for hybrid CPU+GPU execution: `performance` CPU governor, `sudo nvidia-smi -pm 1`, and RAM XMP enabled in BIOS if your DDR4 sticks are clocked down to JEDEC 2133 MT/s.
 
 ```bash
-image=ghcr.io/iamwavecut/ninfer-all:cuda13.4
-docker run --rm -v "$PWD/models:/models" "$image" download bonsai2.5-27b-pq2_0
-docker run --rm --gpus all -p 8080:8080 --ulimit memlock=-1 \
-  -v "$PWD/models:/models" -v ninfer-cache:/cache "$image" run bonsai2.5-27b-pq2_0
+./build-sm86/apps/ninfer-serve \
+  /path/to/NemoChonk-Nano-95B-A7B-Preview-MXFP4-ninferall-v4.ninfer \
+  --model-id NemoChonk-Nano-95B-A7B \
+  --max-concurrency 1 \
+  --host 0.0.0.0 --port 8080 \
+  --expert-residency host \
+  --expert-host-mib 26200 \
+  --host-cache-mib 512 \
+  --expert-lock \
+  --dense-bits mixed \
+  --lm-head-q6 \
+  --expert-cache-adaptive \
+  --structured-output \
+  --max-context 262144
 ```
 
-When the server is ready, send a chat request from a second terminal.
+*(Using `--host-cache-mib 0` with `--expert-host-mib 27000` squeezes ~800 MiB more experts into RAM for single-stream benchmarks, at the cost of evicting your prompt prefix cache whenever another request hits `:8080`.)*
 
-```bash
-curl http://localhost:8080/v1/chat/completions -H 'Content-Type: application/json' \
-  -d '{"model":"bonsai2.5-27b","messages":[{"role":"user","content":"Hello"}]}'
-```
+---
 
-[Linux package](https://iamwavecut.github.io/ninfer-all/docs/release-archive-linux.html) · [Windows package](https://iamwavecut.github.io/ninfer-all/docs/release-archive-windows.html) · [Launch recipes](https://iamwavecut.github.io/ninfer-all/docs/recipes.html)
+## Repository branches
 
-## Supported GPUs
+- `nemochonk-3090` — default landing branch (latest NemoChonk-3090 tree + this README)
+- `opt/crank-3090` — full active optimization stack (`pr1` + `pr2` + decode kernels + `--lm-head-q6` + `--expert-cache-adaptive`)
+- `pr1-expert-lock-pinning` — standalone upstream PR candidate (`f19a485ec`)
+- `pr2-dense-bits` — stacked upstream PR candidate (`3b5e0162b`)
+- `master` — untouched mirror of upstream `iamwavecut/ninfer-all`
 
-NInfer-all runs on [NVIDIA GPUs](https://iamwavecut.github.io/ninfer-all/docs/gpus.html#cards) from Pascal to consumer Blackwell.
-On an 8 GB GPU, [Inkling 2 Mini](https://iamwavecut.github.io/ninfer-all/docs/recipes.html#inkling-2-mini) and
-[Qwen3.8-Flash-Next](https://iamwavecut.github.io/ninfer-all/docs/recipes.html#cards-of-8-to-12-gb) can keep their experts in RAM or on disk.
+## Upstream & License
 
-<details>
-<summary><b>Which CUDA build fits my GPU?</b> — Pascal to Blackwell</summary>
+All core engine architecture, prefill spans, MXFP4/GDN/DSA kernels, and upstream docs (`docs/`) come from [**iamwavecut/ninfer-all**](https://github.com/iamwavecut/ninfer-all), continuing [NInfer](https://github.com/Neroued/ninfer) through the `NInfer-3090` line.
 
-![CUDA 12.9 covers Pascal through Ada. CUDA 13.4 covers Turing through consumer Blackwell.](docs/assets/cuda-architectures.svg)
-
-[Build targets and tested cards](https://iamwavecut.github.io/ninfer-all/docs/gpus.html#architectures) · [Docker images](https://iamwavecut.github.io/ninfer-all/docs/docker.html)
-
-The native release pipeline also assembles a portable Windows or Linux package with **both** CUDA
-backends: `ninfer-<os>-x64-cuda12.9-13.4-<commit12>`. Its small command executables share one
-runtime per CUDA family. The launcher selects CUDA 12 for Pascal and Volta, CUDA 13 for consumer Blackwell,
-and prefers CUDA 13 on overlapping targets when the driver supports it. All selected `--devices`
-must fit one backend. Use `--cuda-backend auto|12|13` to select it explicitly. No CUDA Toolkit
-installation is needed. Keep `backends/` and `help/` beside the executables. Linux also needs the
-recorded Debian system libraries. `--help` and `--version` do not load CUDA.
-
-</details>
-
-<details>
-<summary><b>Which model fits my GPU?</b> — GPU, RAM and disk options</summary>
-
-![GPU memory examples for dense and MoE models. All seven MoE models shown support experts in RAM or on disk. The 8 GB Qwen4 example is an estimate.](docs/assets/gpu-memory.svg)
-
-For a smaller GPU, [keep routed experts in RAM or on disk](https://iamwavecut.github.io/ninfer-all/docs/recipes.html#where-to-keep-moe-experts).
-The GPU still needs space for the other weights, the context and working memory.
-The [examples by card](https://iamwavecut.github.io/ninfer-all/docs/gpus.html#what-fits-by-memory) show specific configurations.
-
-- [Qwen4-35B-A3B IQ3_XXS Uncensored](https://iamwavecut.github.io/ninfer-all/docs/recipes.html#qwen4-35b-a3b) has an estimated
-  8 GB option for one chat with experts in RAM or on disk. The host can keep all the
-  experts in 11.3 GiB of RAM.
-- [Ternary Bonsai 2.5](https://iamwavecut.github.io/ninfer-all/docs/recipes.html#ternary-bonsai-25-27b) is dense. On a 16 GB V100,
-  start with PTQ1_0 and a 32,768-token context.
-- [DeepSeek-V4.1-Flash-1214](https://iamwavecut.github.io/ninfer-all/docs/recipes.html#deepseek-v41-flash) has 123 GiB of routed experts.
-  Use the disk recipe if you cannot spare that much RAM.
-
-</details>
-
-## Supported Models
-
-NInfer-all supports the Qwen3.5 family, including Qwen3.6, Qwen3.8 and Ternary Bonsai,
-as well as Flash-Next, Qwen4, Edge0, Gemma 4, Flint, [Mistral 5 Nano](https://iamwavecut.github.io/ninfer-all/docs/mistral5.html), DeepSeek-V4.1-Flash, Hy4-Flash and
-Inkling 2 Mini. It also serves [Dexter-1](https://iamwavecut.github.io/ninfer-all/docs/dexter.html) for mouse control.
-
-[Launch recipes](https://iamwavecut.github.io/ninfer-all/docs/recipes.html) · [Download catalog](https://iamwavecut.github.io/ninfer-all/docs/models.html) · [Model guides](https://iamwavecut.github.io/ninfer-all/docs/#model-artifacts)
-
-<details>
-<summary><b>How much will I download?</b> — model files and required tables</summary>
-
-![Download sizes in GiB for the selected models, their separate n-gram or Engram tables and the combined files.](docs/assets/model-downloads.svg)
-
-The [download script](https://iamwavecut.github.io/ninfer-all/docs/maintainer/launcher-profiles.html) fetches the [n-gram table](https://iamwavecut.github.io/ninfer-all/docs/models.html#n-gram-tables)
-with the model. The server reads table rows from disk by default.
-
-</details>
-
-## Highlights
-
-Compare [eight GPUs on the same prompts](https://iamwavecut.github.io/ninfer-all/docs/gpu-comparison.html). The tables separate time to first token from decode speed at 512 and 32,768 tokens.
-
-<details>
-<summary>Decode speed by GPU and prompt length</summary>
-
-![Short and long prompt decode rates for Qwen4, Inkling 2, Qwen3.8 and Ternary Bonsai 2.5 with weights on the GPU and drafting off.](docs/assets/gpu-comparison.svg)
-
-</details>
-
-- For Ternary Bonsai 2.5, compare [PTQ1_0 at 512 and 32,768 tokens](https://iamwavecut.github.io/ninfer-all/docs/gpu-comparison.html#ternary-bonsai-25-27b) or [larger windows and other KV formats](https://iamwavecut.github.io/ninfer-all/docs/performance-bonsai.html#ternary-bonsai-25-27b).
-- [Expert storage](https://iamwavecut.github.io/ninfer-all/docs/recipes.html#where-to-keep-moe-experts). Keep routed weights on the GPU, in system memory or on disk.
-- [Multiple GPUs](https://iamwavecut.github.io/ninfer-all/docs/maintainer/pipeline-stages.html). Split layers or divide work inside each layer.
-
-## Features
-
-Use the [CLI](https://iamwavecut.github.io/ninfer-all/docs/cli.html) for one request or [start a server](https://iamwavecut.github.io/ninfer-all/docs/serving.html) for applications.
-The server supports [chat](https://iamwavecut.github.io/ninfer-all/docs/chat-completions.html), [Responses](https://iamwavecut.github.io/ninfer-all/docs/responses.html),
-[Anthropic Messages](https://iamwavecut.github.io/ninfer-all/docs/messages.html), [typed decisions](https://iamwavecut.github.io/ninfer-all/docs/decisions.html) and [structured output](https://iamwavecut.github.io/ninfer-all/docs/structured-output.html).
-
-## Docker
-
-[Choose a container tag](https://iamwavecut.github.io/ninfer-all/docs/docker.html) for your GPU. Use a persistent volume for models and the device profile.
-
-## Building
-
-Use the [Linux](https://iamwavecut.github.io/ninfer-all/docs/build-linux.html) or [Windows](https://iamwavecut.github.io/ninfer-all/docs/build-windows.html) instructions for a source build.
-See [contributing](https://iamwavecut.github.io/ninfer-all/CONTRIBUTING.html) to change the engine or documentation.
-
-## License
-
-NInfer-all continues [NInfer](https://github.com/Neroued/ninfer) through the NInfer-3090 line and
-carries the work of several forks; [CONTRIBUTORS.md](https://iamwavecut.github.io/ninfer-all/CONTRIBUTORS.html) credits each of them.
-
-Apache-2.0, as upstream. The Bonsai artifacts' weights come from PrismML, ProCreations and Qwen,
-all Apache-2.0; their cards list the notices. The Qwen3.8-Flash-Next artifacts carry the Qwen
-Community License 1.0 of their model.
+Licensed under **Apache-2.0**, matching upstream.
