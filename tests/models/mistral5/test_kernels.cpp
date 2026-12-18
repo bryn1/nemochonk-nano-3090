@@ -22,6 +22,7 @@
 #include <numeric>
 #include <random>
 #include <string>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -48,8 +49,8 @@ struct Array {
 
     void load() { device.copy_to_host(host.data(), device.bytes); }
 
-    void random(float scale = 1.f) {
-        for (auto& x : host) { x = T(std::uniform_real_distribution<float>(-scale, scale)(rng)); }
+    void random(float scale = 1.f, std::mt19937& from = rng) {
+        for (auto& x : host) { x = T(std::uniform_real_distribution<float>(-scale, scale)(from)); }
         upload();
     }
 };
@@ -69,33 +70,52 @@ void close(double actual, double expected, double abs, const char* item, double 
     }
 }
 
-void wide() {
-    Array<B> read(3), write(3), keep(3), norm(hidden), x(hidden), y(hidden), out(hidden);
-    Array<float> streams(3 * hidden);
-    read.random();
-    write.random();
-    keep.random();
-    norm.random();
-    x.random();
-    y.random();
-    streams.random();
-    Connection c{read.p(), write.p(), keep.p(), norm.p()};
-    k::write(streams.p(), c, x.p(), y.p(), 1, nullptr);
-    k::read(streams.p(), read.p(), norm.p(), out.p(), 1, nullptr);
-    out.load();
-    std::vector<double> sum(hidden);
-    for (int s = 0; s < 3; ++s) {
-        for (int i = 0; i < hidden; ++i) {
-            double update = double(x[i]) + double(y[i]);
-            double v      = streams[s * hidden + i] * (1 - .1 * sigmoid(-float(keep[s]))) +
-                       2 * sigmoid(write[s]) * update;
-            sum[i] += sigmoid(read[s]) * v;
-        }
+// A layer's write of n tokens' wide residual and two reads after it: in one connect() pass
+// (fused) or a write and then the reads. Its inputs come from a generator of its own.
+void wide(int n, bool fused) {
+    std::mt19937 own(n);
+    Array<B> logit(3), logit2(3), write(3), keep(3), norm(hidden), norm2(hidden), x(n * hidden),
+        y(n * hidden), out(n * hidden), out2(n * hidden);
+    Array<float> streams(n * 3 * hidden);
+    for (Array<B>* a : {&logit, &logit2, &write, &keep, &norm, &norm2, &x, &y}) {
+        a->random(1.f, own);
     }
-    double rms =
-        std::sqrt(std::inner_product(sum.begin(), sum.end(), sum.begin(), 0.) / hidden + 1e-5);
-    for (int i = 0; i < hidden; ++i) {
-        close(out[i], sum[i] / rms * float(norm[i]), 1e-5, "wide", .004);
+    streams.random(1.f, own);
+    const std::vector<float> before = streams.host;
+    Connection c{logit.p(), write.p(), keep.p(), norm.p()};
+    const k::Write w{&c, x.p(), y.p()};
+    const k::Read first{logit.p(), norm.p(), out.p()}, second{logit2.p(), norm2.p(), out2.p()};
+    if (fused) {
+        k::connect(streams.p(), w, {first, second}, n, nullptr);
+    } else {
+        k::connect(streams.p(), w, {}, n, nullptr);
+        k::connect(streams.p(), {}, {first, second}, n, nullptr);
+    }
+    out.load();
+    out2.load();
+    streams.load();
+    for (int t = 0; t < n; ++t) {
+        std::vector<double> v(3 * hidden);
+        for (int s = 0; s < 3; ++s) {
+            for (int i = 0; i < hidden; ++i) {
+                const int at        = t * 3 * hidden + s * hidden + i;
+                const double update = double(x[t * hidden + i]) + double(y[t * hidden + i]);
+                v[s * hidden + i]   = before[at] * (1 - .1 * sigmoid(-float(keep[s]))) +
+                                    2 * sigmoid(write[s]) * update;
+                close(streams.host[at], v[s * hidden + i], 1e-5, "wide write", 1e-6);
+            }
+        }
+        for (auto [l, g, o] : {std::tuple{&logit, &norm, &out}, std::tuple{&logit2, &norm2, &out2}}) {
+            std::vector<double> sum(hidden);
+            for (int s = 0; s < 3; ++s) {
+                for (int i = 0; i < hidden; ++i) { sum[i] += sigmoid((*l)[s]) * v[s * hidden + i]; }
+            }
+            const double rms = std::sqrt(
+                std::inner_product(sum.begin(), sum.end(), sum.begin(), 0.) / hidden + 1e-5);
+            for (int i = 0; i < hidden; ++i) {
+                close((*o)[t * hidden + i], sum[i] / rms * float((*g)[i]), 1e-5, "wide read", .004);
+            }
+        }
     }
 }
 
@@ -299,10 +319,57 @@ void decoded(int rows, int cols) {
            "decoded 12-bit rows differ from the BF16 words");
 }
 
+// Exact dyadic scales and inputs keep every partial sum representable in FP32.
+// Generate each integer first, independently of the kernels' packed-word readers.
+void mixed_rows(int cols, int bits) {
+    constexpr int rows = 37;
+    const int count = rows * cols;
+    Array<unsigned char> codes(count * bits / 8);
+    Array<unsigned short> scales(count / 32);
+    Array<B> words(count), input(4 * cols);
+    Array<float> output(4 * rows);
+    std::mt19937 gen(42);
+    for (int i = 0; i < count; ++i) {
+        const unsigned code = gen() & ((1u << bits) - 1);
+        const int value = bits == 6 ? int(code) - 31 : (code < 128 ? int(code) : int(code) - 256);
+        const int shift = (i / 32) % 4;
+        scales[i / 32] = (15 - shift) << 10;
+        for (int j = 0; j < bits; ++j) {
+            const int at = i * bits + j;
+            codes[at / 8] |= ((code >> j) & 1) << (at % 8);
+        }
+        words[i] = B(float(value) / (1 << shift));
+    }
+    for (auto& x : input.host) { x = B(float(int(gen() % 9) - 4) / 8); }
+    codes.upload();
+    scales.upload();
+    input.upload();
+    const Matrix m{codes.p(), false, count, scales.p(), bits};
+    k::decode(m, 0, 5, cols, words.p(), nullptr);
+    k::decode(m, 5, rows - 5, cols, words.p() + 5 * cols, nullptr);
+    const auto expected = words.host;
+    words.load();
+    expect(std::memcmp(expected.data(), words.host.data(), words.device.bytes) == 0,
+           "mixed rows differ from decoded values");
+    const k::Projection p{m, output.p(), rows, true};
+    for (int n : {2, 3, 4}) {
+        k::project(&p, 1, input.p(), cols, n, nullptr);
+        output.load();
+        for (int i = 0; i < n * rows; ++i) {
+            double dot = 0;
+            for (int j = 0; j < cols; ++j) {
+                dot += double(expected[(i % rows) * cols + j]) * double(input[(i / rows) * cols + j]);
+            }
+            expect(double(output[i]) == dot, "mixed verification projection differs from FP64");
+        }
+    }
+}
+
 // A few tokens' projections: matrices of several heights in one launch, every second one encoded
 // (`form` 1: in 12 bits, 2: as MXFP8 rows), whose sums are those of their BF16 words bit for bit.
-void projections(int n, int cols, int form) {
-    const int rows[] = {40, 4, 512, 33};
+// With `tall` the third matrix has that many rows, for a grid of more blocks than the GPU has SMs.
+void projections(int n, int cols, int form, int tall = 0) {
+    const int rows[] = {40, 4, tall ? tall : 512, 33};
     Array<B> x(std::size_t(n) * cols);
     x.random();
     std::vector<std::unique_ptr<Array<B>>> weights, outs, plain;
@@ -329,6 +396,9 @@ void projections(int n, int cols, int form) {
                          fp32 ? static_cast<void*>(wide_plain.p()) : plain.back()->p(), r, fp32});
     }
     k::project(list.data(), int(list.size()), x.p(), cols, n, nullptr);
+    if (form == 2 && n >= 2 && n <= 4) {
+        k::project(&list[2], 1, x.p(), cols, n, nullptr);
+    }
     k::project(words.data(), int(words.size()), x.p(), cols, n, nullptr);
     wide.load();
     wide_plain.load();
@@ -1121,16 +1191,26 @@ int main() {
     auto err    = cudaGetDeviceCount(&devices);
     if (ninfer::test::cuda_unavailable(err) || (err == cudaSuccess && !devices)) { return 77; }
     try {
-        wide();
+        wide(1, true);
+        wide(5, true);
+        wide(3, false);
         recurrent({3, 2});
         recurrent({130, 5, 97});
         for (int n : {1, 2, 3, 7}) {
             for (int form : {0, 1, 2}) { projections(n, n == 3 ? 768 : 3072, form); }
         }
+        int sms = 0;
+        expect(cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, 0) == cudaSuccess,
+               "no SM count");
+        for (int form : {0, 1, 2}) { projections(3, 3072, form, 32 * sms + 64); }
         decoded(1001, 3072);
         decoded(64, 12288);
         decoded8(1001, 3072);
         decoded8(64, 12288);
+        for (int bits : {6, 8}) {
+            mixed_rows(768, bits);
+            mixed_rows(3072, bits);
+        }
         rows_quantized(33, 3072);
         rows_quantized(64, 768);
         wide_products(1400, 3072, 9, true);
