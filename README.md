@@ -26,54 +26,57 @@ Clean topic commits stacked on `iamwavecut/ninfer-all` `2026-12-18.8` (`b037463c
 
 1. **Disjoint 32 GB RAM pinning + VRAM hot-expert lock (`--expert-lock`, `f19a485ec`, aligned in `b2632a8de` + `0c731e004`)**
    - `order_pinned_experts` pins host experts in routing-profile order matching `ExpertDelivery::prime`'s exact tie-breaks, skipping experts expected in VRAM so the `32 GB` host tier holds the *next* hottest tier instead of duplicating VRAM slots (`4,259` of `4,678` persistent profile experts locked in VRAM, zero stranded hot experts).
-   - `--expert-lock` pins profile-hot VRAM experts that have no host RAM copy (`Pending`, never victimized), cutting short-bench NVMe reads from `157–208 GiB` down to `8.7–19 GiB` (and `10.3–10.6 GiB` in full `2×400` runs with `0c731e004`) with zero arithmetic change.
-2. **Load-time 6/8-bit dense & Q6 output head (`--dense-bits mixed --lm-head-q6`, `3b5e0162b` + `b2632a8de`)**
-   - Re-quantizes non-expert matrices directly from the v4 artifact at load into compact 32-weight block row layouts and immediately drops source BF16 host memory (zero host overcommit).
+   - `--expert-lock` pins profile-hot VRAM experts that have no host RAM copy (`Pending`, never victimized), cutting short-bench NVMe reads from `157–208 GiB` down to `8.4–10.6 GiB` with zero arithmetic change.
+2. **Load-time 6/8-bit dense, Q6 output head & MXFP8 support (`--dense-bits mixed --lm-head-q6`, `3b5e0162b` + `b2632a8de` + `#975` `a8ff15448`)**
+   - Re-quantizes non-expert matrices directly from the v4 artifact at load into compact 32-weight block row layouts (including WaveCut's `Form::Mxfp8` Preview artifact via a 256-entry E4M3 LUT) and immediately drops source host memory (zero host overcommit).
    - `mixed` keeps GDN mixers, DSA indexers, and MTP linear at 8-bit while packing dense, shared MLP, latent, and attention projections (plus `output/weight` with `--lm-head-q6`, shrinking head storage to `624 MiB` and freeing `576 MiB`) at 6-bit.
-3. **Ampere `sm_86` decode kernels (`7dec020b0` + `0c731e004`)**
-   - Rewrote 6-bit `Columns<3>` loads (`projection.cu`) to use aligned 32-bit loads + `__funnelshift_r`, then added lossless BF16 `4×1` `project_1_fast_kernel` (`__ldcs`, `uint4` Q8, contiguous Q6 `eval16`) and a 16-lane half-warp `project_1_q6_768_kernel` (`cols==768`), driving `project_kernel` from `8.693 → 5.062 → 4.388 ms/tok` (isolated `4096×3072` `52.60 → 16.66 µs`, `18432×3072` `242.77 → 63.28 µs`).
-   - Added a `Tile=16` (`64`-thread) sparse-stage narrow kernel (`experts.cu`, `n=1`) with `__ldcs` streaming loads (`32.08 → 20.71 µs` per missing pair).
+   - Switching to WaveCut's Preview MXFP8 artifact dropped `ppl_big.txt` below `5.000` (**`4.998530` wide / `4.998757` narrow**) at the same VRAM footprint and `~939 MB` smaller on disk.
+3. **Ampere `sm_86` decode & prefill kernels (`7dec020b0`, `0c731e004`, `a8ff15448`, `opt/prefill-mtp-3090` `bc4029daa`)**
+   - Rewrote 6-bit `Columns<3>` loads (`projection.cu`) to use aligned 32-bit loads + `__funnelshift_r`, added lossless BF16 `4×1` `project_1_fast_kernel<false/true>` (`__ldcs`, `uint4` Q8, contiguous Q6 `eval16`, MXFP8 `Columns<4>`), a 16-lane half-warp `project_1_q6_768_kernel` (`cols==768`), vectorized mixed row decode + shape-staged narrow verification (`781f8dd94`), and fused residual write+read (`#1013`, `0bc920043`).
+   - Added a `Tile=16` (`64`-thread) sparse-stage narrow kernel (`experts.cu`, `n=1`) with `__ldcs` streaming loads (`32.08 → 20.71 µs`), and shrank grouped MXFP4 prefill tiles (`64×128 → 64×64`, `112 → 80` regs, `2 → 3` resident blocks/SM on `sm_86`, `c8efeffe7`).
    - Replaced `route_kernel`'s multi-pass loop (`kernels.cu`) with a 1-barrier bit-exact warp-local top-10 + warp-0 merge.
-4. **Low-latency CPU experts, batched I/O & tighter host RAM (`7dec020b0` + `0c731e004`)**
-   - Eliminated `mutex_`/`notify_all()` on the spinning `CpuSpinPool` fast path, added waiter-tracked `_mm_pause()` spinning (`kSpinLimit = 250000`) ahead of futex sleeps in `file_read_pool.cpp`, batched DMA + unpinned CPU reads into one `FileReadPool::read()` with streaming DMA H2D (`expert_delivery.cu`), and switched `cpu_rows_avx2.cpp` to `vpshufb` signed-int LUT + deferred block scale + `_mm_prefetch`.
+4. **Low-latency CPU experts, batched I/O & tighter host RAM (`7dec020b0` + `0c731e004` + `#978` `05ee9c392` / `31b93b318`)**
+   - Eliminated `mutex_`/`notify_all()` on the spinning `CpuSpinPool` fast path, added waiter-tracked `_mm_pause()` spinning (`kSpinLimit = 250000`) ahead of futex sleeps in `file_read_pool.cpp`, batched DMA + unpinned CPU reads into one `FileReadPool::read()` with streaming DMA H2D (`expert_delivery.cu`), and switched `cpu_rows_avx2.cpp` to `vpshufb` signed-int LUT + deferred block scale + `_mm_prefetch` matching GPU's 4-accumulator reduction bit-identically (with `#978` BF16 `expert_relu2()` rounding).
    - Cut `staging_bytes` (`128 → 32 MiB`) and added `::malloc_trim(0)` after `load()`, allowing `--expert-host-mib 26500` alongside `--host-cache-mib 512`.
-5. **Fine-grained `2 MiB` KV-to-expert lending & VRAM reclaim (`--expert-cache-adaptive`, `2c90f3bed` + `0c731e004`)**
-   - Reserves full `--max-context` virtual address space via `GrowableRegion` (keeping CUDA Graphs valid) while backing physical KV in **`256`-token (`2 MiB` VMM granule) steps** instead of static `262K` or `32K` jumps.
-   - Reclaimed `424 MiB` of permanent decode VRAM by capping `plan_span()` at `8,192` tokens (`streams` `576 → 288 MiB`) and lowering `index_rows` (`264 → 128 MiB`), bringing expert cache from **`4,982` → `5,518` → `5,700` slots (`14,916 MiB`)** and aligning `model.cpp` `kFixed = 4960 MiB`.
-6. **Agent-friendly prefix retention on 32 GB (`--expert-host-mib 26500 --host-cache-mib 512`)**
-   - Keeps a `512 MiB` pinned host checkpoint store alongside `26,500 MiB` of pinned host experts so background tool/approval/cron requests do not wipe an active multi-turn session's prefix cache (`10,052 / 10,156 = 99.8%` restored, `81.16 MB` H2D in `cache2.py`).
+5. **Fine-grained `2 MiB` KV-to-expert lending & 5-chunk prefill spans (`--expert-cache-adaptive`, `2c90f3bed`, `0c731e004`, `#977` `9dd1cf3c7`, `bc4029daa`)**
+   - Full upstream PR `#977` `2 MiB`-paged growing KV beside elastic experts with `kKvHeadroom = 0` (`5,695` slots before `#998` rewind state), reclaiming `424 MiB` permanently (`index_rows` `264 → 128 MiB`, `streams` `576 → 288 MiB`).
+   - `opt/prefill-mtp-3090` (`bc4029daa`) spans **5 offloaded prompt chunks (`10,240` tokens)** instead of 4 (`8,192`), avoiding a 3rd expert-bank pass past `16K` at a cost of only `22` slots (`5,686 → 5,664`).
+6. **Correctness & agent-friendly prefix retention (`#998`, `#1007`, `#1015–#1017`, `--host-cache-mib 512`)**
+   - Banned-word `rewind()` (`#998`, `27 MiB` / `-9` slots), media-part cache boundary fix (`#1007`), and opt-in MTP/lookup upgrades (`#995`, `#1015`, `#1016` lone-gate renewal, `#1017` SMEM projection staging for `n=2..4`).
+   - Keeps a `512 MiB` pinned host checkpoint store alongside `26,500 MiB` of pinned host experts (saturates around `~96K–100K` tokens; `10,052` tokens restored in `cache2.py`).
 
 ---
 
-## Verified benchmarks & quality gates (deployed `0c731e004`)
+## Verified benchmarks & quality gates (`a8ff15448` vs `bc4029daa`)
 
-Measured at **256K (`262,144`) context** on WaveCut's updated MXFP4 v4b artifact (`58 GiB`), greedy decode, `2×400` token prompts + held-out prompts on RTX 3090 (`366 W`) + Ryzen 5 5500 (`2133 MT/s` DDR4) + 32 GB RAM (`5,946`-token `ppl_big.txt` gate `<= 5.015`):
+Measured at **256K (`262,144`) context** on RTX 3090 (`366 W`) + Ryzen 5 5500 (`2133 MT/s` DDR4) + 32 GB RAM (`5,946`-token `ppl_big.txt` gate `<= 5.015`):
 
-| Build / Config | Context | Main bench | Held-out | Code | Thinking | Slots | `ppl_big.txt` (Wide / Narrow) | Status |
+| Build / Config | Artifact | Context | Main bench | Held-out | `16K` / `32K` TTFT | Slots | `ppl_big.txt` (Wide / Narrow) | Status |
 |---|---|---|---|---|---|---|---|---|
-| Stock `ninfer-all` `2026-12-17.4` | 64K / 500K | `20.36` / `15.18` | — | `12.2` (@500K) | `11.9` (@500K) | 3,860 / 2,354 | `5.0030` | Superseded |
-| Stock `ninfer-all` `2026-12-18.8` (`b037463c9`) | 64K | `36.5` | `33.0` | — | — | 4,722 | `5.01516` | Baseline (`157 GiB` disk) |
-| PR 1 + PR 2 (`3b5e0162b`, `--dense-bits mixed`) | 256K | `52.47` | `52.27` | `44.55` | `49.35` | 4,982 | `5.011980` | Fallback |
-| `opt/crank-3090` (`2c90f3bed`, `+ Q6 head + 32K KV loan`) | 256K | `69.70` | `66.03` | `56.20` | `60.10` | 5,518 | `5.011191` / `5.011284` | Fallback |
-| **Deployed `opt/crank-3090-p2` (`0c731e004`)** | **256K** | **`72.99 / 73.56 tok/s`** | **`75.94 tok/s`** | **`56.65 / 58.30`** | **`55.15 / 56.20`*** | **5,700** | **`5.011191` / `5.004707`** | **Live & validated** |
+| Stock `ninfer-all` `2026-12-17.4` | v4 | 64K / 500K | `20.36` / `15.18` | — | — (`9m00s` @64K) | 3,860 / 2,354 | `5.0030` | Superseded |
+| Stock `ninfer-all` `2026-12-18.8` (`b037463c9`) | v4b | 64K | `36.5` | `33.0` | — (`35 s` @64K) | 4,722 | `5.01516` | Baseline (`157 GiB` disk) |
+| PR 1 + PR 2 (`3b5e0162b`, `--dense-bits mixed`) | v4b | 256K | `52.47` | `52.27` | — | 4,982 | `5.011980` | Fallback |
+| `opt/crank-3090` (`2c90f3bed`) | v4b | 256K | `69.70` | `66.03` | — | 5,518 | `5.011191` / `5.011284` | Fallback |
+| `opt/crank-3090-p2` (`0c731e004`) | v4b | 256K | `72.99 / 73.56` | `75.94` | — | 5,700 | `5.011191` / `5.004707` | Fallback |
+| **`sync/upstream-2026-12-18-p2` (`a8ff15448`)** | **MXFP8** | **256K** | **`77.22`** *(3-run avg)* | **`70.94`** *(3-run avg)* | `7.31 s` / `14.58 s` | **5,686** | **`4.998530` / `4.998757`** | **Validated (fallback)** |
+| **`opt/prefill-mtp-3090` (`bc4029daa`)** | **MXFP8** | **256K** | **`76.87`** *(med `77.30`)* | **`72.83`** *(med `73.65`)* | **`6.32 s` / `12.83 s`** | **5,664** | **`4.998530` / `4.998757`** | **Merged (`nemochonk-3090`)** |
 
-*\*`thinking` showed cold-round-1 → warm-round-2 variance (`43.1–46.1` → `66.3–67.2 tok/s`).*
+*(In the head-to-head 3-run session on Preview MXFP8, `bc4029daa` beat `a8ff15448` on held-out `+1.89 tok/s`, matched main within `0.35 tok/s`, pooled `78.66 / 73.63 tok/s`, and kept PPL bit-identical.)*
 
-### Additional deployed `0c731e004` metrics
-- **Per-prompt `2×400` breakdown (`final3b-26500`):** Code `58.30` (`[51.9, 64.7]`) · Thinking `56.20` (`[46.1, 66.3]`) · French `79.00` · Story `86.85` · Chinese `87.45` tok/s (min/max `46.1 / 88.0`; round-2 mean `77.32 tok/s`). Held-out (`2×400`): Math `66.75` · Agent `70.60` · Medicine `81.50` · Japanese `84.90` tok/s.
-- **Long-context & prefill:** `64K` prefill **`2.65–2.78k tok/s`** (`64K` recall decode **`76.8 tok/s`** vs `68.1`); **`214,855`-token** probe **`2.63k tok/s` prefill / `73.3 tok/s` decode** (vs `66.2`, recall/coherence PASS).
-- **Cache, I/O & footprint (`2×400` main):** `5,700` slots (`14,916 MiB`, `4,259` of `4,678` locked), `85.2%` expert hit rate (`84.3%` held-out), `228.9–229.3 GiB` moved (vs `239.2`), **`10.32–10.59 GiB` disk read** (down `-41–43%` from `18.04 GiB`), `29.38–29.40 GiB` RSS / `606–626 MiB` swap (`755 MiB` at `215K`).
-- **Nsight trace delta (`2c90f3bed → 0c731e004`, 62 decode tokens):** Decode wall `25.884 → 22.432 ms/tok`, kernel sum `24.039 → 19.970 ms/tok`, `wait_phase` `13.860 → 10.612 ms/tok`, `project_kernel` `5.062 → 4.388 ms/tok`, H2D memcpy `97.16 → 90.44 MB/tok` (`7.737 → 7.163 ms/tok`).
-- **Verification suite on deployed binary:** `eval_quality.py` `9/9`, `[TOOL_CALLS]` + JSON-Schema PASS (`3/3`), `64K` & `~215K` recall PASS, `cache2.py` host-cache interruption PASS (`10,052 / 10,156 = 99.8%`, `81.16 MB` restored; `cache.py` hit `8,192 / 10,050 = 81.5%` because anchors align to the `8,192`-token span), `ctest` (`mistral5_kernels`, `expert_delivery`, `cli_options`) `3/3`, `compute-sanitizer synccheck` `0` errors *(disclosure: `racecheck` hit the 180 s timeout — header only)*.
+### Additional `bc4029daa` metrics (3-run medians / averages vs `a8ff15448`)
+- **Prefill / TTFT:** `16K` cold **`6.318 s`** vs `7.312 s` (**`-13.6%`**, `2,616` vs `2,260 tok/s`); `2,366`-token delta **`2.074 s`** vs `2.091 s` (transfer-bound floor: `22.62` vs `22.69 GiB` H2D); `32K`-on-`64K` **`12.829 s`** vs `14.577 s` (**`-12.0%`**, `2,517` vs `2,216 tok/s`); `64K` cold `23.455 s` vs `23.256 s`; `~215K` single-run probe `80.165 s` (`73.3 tok/s` decode) vs `83.362 s` (`70.5 tok/s`).
+- **Nsight delta (`a8ff15448 → bc4029daa`, `16K` cold cumulative ms):** grouped experts `2,127 → 2,004`, dense row decode **`58.8 → 24.1` (`-59%`)**, wait phase `96.4 → 77.5`, H2D volume **`69.24 → 54.64 GiB` (`-21%`)**, file reads `21,950 → 18,767`.
+- **Cache, I/O & footprint (3-run avg):** `5,664` slots (`4,259` locked), `85.52%` hit rate (`85.64%` on `a8ff15448`), `9.69 GiB` disk read (`9.62`), `28.09 GiB` RSS / `575 MiB` swap.
+- **Verification suite:** `eval_quality.py` `9/9`, `[TOOL_CALLS]` + JSON-Schema `3/3`, `64K` & `~215K` recall PASS, `cache2.py` PASS (`10,052` tokens reused), `bad_words` rewind PASS (8 rewinds), `ctest` `8/8`, `compute-sanitizer synccheck` `0` errors *(disclosure: `racecheck` hit the 45 s bound — inconclusive)*.
 
 > **Rejected on 3090 + 32 GB (tested & discarded):**  
-> - **MTP & `--adaptive-mtp` (fixed `draft=1..2`, `--draft-min-p 0.4..0.7`, adaptive 1–3 with elastic KV):** `41.2–66.2 tok/s` main / `60.9–65.9` held-out (`24.9–32.9 GiB` disk read) — draft verification and `~586 MiB` MTP overhead overwhelm PCIe Gen 3 / 32 GB RAM.  
+> - **MTP / `--adaptive-mtp` / context lookup (`#980`, `#995`, `#1015`, `#1016`, `#1017` — fair same-build `bc4029daa` test, `18/18` requests drafted):** Plain **`75.75 / 71.04`** (`9.99 GiB` disk) vs Adaptive **`62.70 / 65.62`** (`31.29 GiB`), Fixed **`62.65 / 62.29`** (`30.18 GiB`), MTP+lookup **`60.51 / 64.88`** (`31.54 GiB`). Instrumented adaptive run requested `54.78 GiB` of file-backed experts (`40.49 GiB` from target verification alone, `6.02 GiB` MTP layer, `8.27 GiB` other target work) vs `21.36 GiB` plain, losing `278` locked experts (`4,259 → 3,981`). Keep opt-in for `64 GB+` RAM hosts.  
 > - **`io_uring` buffered (`63.03 / 64.78`) & `O_DIRECT` (`66.95 / 62.98`, `34.07 GiB` disk):** Both trailed `FileReadPool`'s spin-polled `pread` path (`70.84 / 69.72`).  
 > - **`__dp4a` projections (`71.04 / 70.85`), `__dp4a` narrow experts (`72.05 / 70.33`), AVX2 INT8 `maddubs` (`72.39 / 72.42`):** All trailed lossless `4×1` BF16 + `vpshufb` (`73.65 / 72.90`).  
 > - **`--kv-dtype rk4v4`:** PPL rose to `5.023517` (`> 5.015` gate). **`sk4v4` (`#1003`) & `--expert-route-bias` (`#983`):** Skipped (recall flip / lossy).  
 > - **`--lm-head-q8` (`66.38 / 66.12` screen):** Slower and higher wide PPL (`5.014366`) than `--lm-head-q6` (`5.011191`).  
 > - **Blended custom routing profile (`69.42` main / `66.75` held-out):** Helped code but hurt thinking vs WaveCut's embedded profile.  
-> - **`SPAN_CHUNKS=2` + `SCORE_MIB=64`:** Collapsed 64K prefill `2.76k → 1.92k tok/s`.
+> - **`SPAN_CHUNKS=2` + `SCORE_MIB=64`:** Collapsed 64K prefill `2.76k → 1.92k tok/s`. **`16,384 / 4,096` chunk:** `20.54 s` `64K` TTFT, but cost `168` slots (`5,518`).
 
 ---
 
@@ -135,8 +138,10 @@ Make sure `LimitMEMLOCK=infinity` (`ulimit -l unlimited`) is set so pinned host 
 
 ## Repository branches
 
-- `nemochonk-3090` — default landing branch (latest NemoChonk-3090 tree + this README)
-- `opt/crank-3090-p2` — deployed pass-2 optimization stack (`0c731e004`: `4×1` BF16 / `768`-col Q6, 1-barrier `route_kernel`, `vpshufb` AVX2, `FileReadPool` spin, `2 MiB` KV steps, `8192` span, `32 MiB` staging)
+- `nemochonk-3090` — default landing branch (latest merged NemoChonk-3090 tree + this README)
+- `opt/prefill-mtp-3090` — prefill/TTFT + `#1013`/`#1015`/`#1016`/`#1017` stack (`bc4029daa`: vectorized row decode, `64×64` MXFP4 tiles, 5-chunk `10,240` span)
+- `sync/upstream-2026-12-18-p2` — upstream sync pass 2 (`a8ff15448`: `#975` MXFP8 + E4M3 LUT, `#977` `2 MiB` paged KV `kKvHeadroom=0`, `#978` BF16 `expert_relu2` + bit-exact AVX2, `#995`, `#998` rewind, `#1007`)
+- `opt/crank-3090-p2` — pass-2 optimization stack (`0c731e004`: `4×1` BF16 / `768`-col Q6, 1-barrier `route_kernel`, `vpshufb` AVX2, `FileReadPool` spin, `2 MiB` KV steps, `8192` span, `32 MiB` staging)
 - `opt/crank-3090` — pass-1 optimization stack (`2c90f3bed`: `pr1` + `pr2` + Q6 head + `32K` KV loan)
 - `pr1-expert-lock-pinning` — standalone upstream PR candidate (`f19a485ec`)
 - `pr2-dense-bits` — stacked upstream PR candidate (`3b5e0162b`)
