@@ -60,9 +60,10 @@ Measured at **256K (`262,144`) context** on RTX 3090 (`366 W`) + Ryzen 5 5500 (`
 | `opt/crank-3090-p2` (`0c731e004`) | v4b | 256K | `72.99 / 73.56` | `75.94` | — | 5,700 | `5.011191` / `5.004707` | Fallback |
 | **`sync/upstream-2026-12-18-p2` (`a8ff15448`)** | **MXFP8** | **256K** | **`77.22`** *(3-run avg)* | **`70.94`** *(3-run avg)* | `7.31 s` / `14.58 s` | **5,686** | **`4.998530` / `4.998757`** | **Validated (fallback)** |
 | **`opt/prefill-mtp-3090` (`bc4029daa`)** | **MXFP8** | **256K** | `76.87` *(med `77.30`)* | `72.83` *(med `73.65`)* | `6.32 s` / `12.83 s` | `5,664` | `4.998530` / `4.998757` | Fallback |
-| **`sync/upstream-2026-12-19-p3` (`393711c1b`)** | **MXFP8** | **256K** | **`76.95`** *(clean rerun)* | **`73.78`** *(clean rerun)* | **`6.13 s` / `12.31 s`** | **5,664** | **`4.998530` / `4.998757`** | **Live & validated** |
+| `sync/upstream-2026-12-19-p3` (`393711c1b`) | MXFP8 | 256K | `76.95` *(clean rerun)* | `73.78` *(clean rerun)* | `6.13 s` / `12.31 s` | `5,664` | `4.998530` / `4.998757` | Fallback |
+| **`opt/1033-prefill-counters` (`b68f55006`)** | **MXFP8** | **256K** | **`77.22 tok/s`** | **`72.09 tok/s`** | **`5.81 s` / `11.52 s`** | **5,665** | **`4.992014` / `4.998757`** | **Live & validated** |
 
-*(In the Sync 3 pass on Preview MXFP8, `393711c1b` ports `#1018`, `#1019`, `#1020`, `#1021`, `#1023`, `#1024`, `#1025`, `#1026`, and `#1030` (`#1033` held back after wide PPL drifted `4.9985 → 5.0099`, under investigation), cutting `~215K` prefill from `80.17 → 75.58 s` (`2.85k tok/s`), `32K` delta `12.83 → 12.31 s`, `64K` `23.46 → 22.50 s`, and `16K` warm `6.32 → 6.13 s` with bit-identical PPL and `9/9` ctest / `synccheck` clean.)*
+*(Commit `b68f55006` fixes an upstream `#1033` FP32 rounding regression in `recurrence.cu` — dropping wide PPL from upstream's `5.009935` to **`4.992014`**, beating `393711c1b`'s `4.998530` while matching decode bit-exact across `25.16M` captured outputs and cutting `64K` prefill to **`20.88 s` (`3,088 tok/s`)** and `~215K` to **`70.48 s` (`3,048 tok/s`, `-15 GiB` disk)**.)*
 
 ### Additional `bc4029daa` metrics (3-run medians / averages vs `a8ff15448`)
 - **Prefill / TTFT:** `16K` cold **`6.318 s`** vs `7.312 s` (**`-13.6%`**, `2,616` vs `2,260 tok/s`); `2,366`-token delta **`2.074 s`** vs `2.091 s` (transfer-bound floor: `22.62` vs `22.69 GiB` H2D); `32K`-on-`64K` **`12.829 s`** vs `14.577 s` (**`-12.0%`**, `2,517` vs `2,216 tok/s`); `64K` cold `23.455 s` vs `23.256 s`; `~215K` single-run probe `80.165 s` (`73.3 tok/s` decode) vs `83.362 s` (`70.5 tok/s`).
@@ -140,7 +141,8 @@ Make sure `LimitMEMLOCK=infinity` (`ulimit -l unlimited`) is set so pinned host 
 ## Repository branches
 
 - `nemochonk-3090` — default landing branch (latest merged NemoChonk-3090 tree + this README)
-- `sync/upstream-2026-12-19-p3` — upstream sync pass 3 (`393711c1b`: `#1018–#1021`, `#1023–#1026`, `#1030`; `#1033` deferred pending wide-PPL fix)
+- `opt/1033-prefill-counters` — live `#1033` FP32-exact staged scan + `/stats` `fill_ahead()` / respell counters (`b68f55006`)
+- `sync/upstream-2026-12-19-p3` — upstream sync pass 3 (`393711c1b`: `#1018–#1021`, `#1023–#1026`, `#1030`)
 - `opt/prefill-mtp-3090` — prefill/TTFT + `#1013`/`#1015`/`#1016`/`#1017` stack (`bc4029daa`: vectorized row decode, `64×64` MXFP4 tiles, 5-chunk `10,240` span)
 - `sync/upstream-2026-12-18-p2` — upstream sync pass 2 (`a8ff15448`: `#975` MXFP8 + E4M3 LUT, `#977` `2 MiB` paged KV `kKvHeadroom=0`, `#978` BF16 `expert_relu2` + bit-exact AVX2, `#995`, `#998` rewind, `#1007`)
 - `opt/crank-3090-p2` — pass-2 optimization stack (`0c731e004`: `4×1` BF16 / `768`-col Q6, 1-barrier `route_kernel`, `vpshufb` AVX2, `FileReadPool` spin, `2 MiB` KV steps, `8192` span, `32 MiB` staging)
