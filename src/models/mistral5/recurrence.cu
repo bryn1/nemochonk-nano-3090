@@ -1,15 +1,14 @@
-// The recurrent mixer over a prompt chunk: its causal convolutions in time segments, and its three
-// Householder updates a token as one affine map per head and kSpan tokens.
+// The recurrent mixer over a prompt chunk: its causal convolutions in time segments, then its
+// three Householder updates a token as one scan through the tokens.
 //
 // A token turns a head's state S [value][key] into S <- g S, then three times
-// S <- S + b (v - S k) k^T / |k|. Over a span of tokens that is S <- S M^T + N with M [key][key]
-// and N [key][value] free of S, so every span finds its M and N at once by running the updates on
-// the columns of [I | 0] (transition_kernel). pass_kernel then takes the state through the spans in
-// order, keeping what each one starts from, and output_kernel reruns every span on its own state to
-// read the tokens' outputs. All of it is FP32, as the one-token-at-a-time delta_kernel.
+// S <- S + b (v - S k') k'^T with k' = k / |k|. Keep decode's FP32 reduction tree
+// and apply each correction before taking the next dot product. Expanding the dots using
+// precomputed key inner products changes rounding, including which BF16 output is stored.
 #include "models/mistral5/device_math.cuh"
 
 #include "core/device_launch.h"
+#include "ops/common/device_multiprocessors.h"
 
 #include <algorithm>
 #include <cstdint>
@@ -17,7 +16,7 @@
 namespace ninfer::models::mistral5::kernels {
 namespace {
 
-constexpr int kSpan = 64, kSegment = 64, kColumns = key + value, kStrip = 16;
+constexpr int kSegment = 64;
 
 // The raw rows before each segment of [history | x], and the last three of it: what a segment's
 // first tokens convolve with, taken before the segments overwrite x.
@@ -70,224 +69,152 @@ __global__ void segment_kernel(B* x, Weight weights, const B* edges, B* past, in
     }
 }
 
-// Block (head, span). Without Output, thread c holds column c of [M | N], starting from [I | 0];
-// with it, thread v holds row v of the span's state and reads the tokens' outputs. A token's three
-// raw keys reach shared memory while the token before runs. One block an SM: without that bound
-// ptxas gives Pascal's threads 32 registers for the column and keeps the rest in local memory.
-template <bool Output>
-__global__ void __launch_bounds__(Output ? value : kColumns, 1)
-    transition_kernel(Delta d, Weight a_log, Weight dt, float* states, float* maps, int n) {
-    constexpr int kThreads = Output ? value : kColumns, kWords = 3 * (key / 2) / kThreads;
-    __shared__ __align__(16) float ks[2][3][key];
-    __shared__ __align__(16) float qs[Output ? 2 : 1][Output ? key : 4];
-    __shared__ float squares[2][4][2];
-    const int h = blockIdx.x, span = blockIdx.y, tid = threadIdx.x;
-    const int first = span * kSpan, last = min(n, first + kSpan);
-    const int v_row  = Output ? tid : tid - key;
-    const float rate = get(a_log, h), bias = get(dt, h);
-    float s[key];
-    if constexpr (Output) {
-        const auto* from = reinterpret_cast<const float4*>(
-            states + (std::int64_t(span * heads + h) * value + tid) * key);
-#pragma unroll
-        for (int i = 0; i < key / 4; ++i) {
-            const float4 f = from[i];
-            s[4 * i] = f.x, s[4 * i + 1] = f.y, s[4 * i + 2] = f.z, s[4 * i + 3] = f.w;
-        }
-    } else {
-#pragma unroll
-        for (int i = 0; i < key; ++i) { s[i] = i == tid ? 1.f : 0.f; }
-    }
+// Decay, gates, inverse key norms and query factor: one warp per (token, head).
+struct Record {
+    float decay, b0, b1, b2, i0, i1, i2, qn;
+};
+static_assert(sizeof(Record) == 32);
 
-    struct Token {
-        unsigned k[kWords], q;
-        B v[3], beta[3], decay;
-    };
-
-    const auto fetch_keys = [&](Token& z, int t) {
-        if (t >= last) { return; }
-        const std::int64_t th = t * heads + h;
-        const auto* k         = reinterpret_cast<const unsigned*>(d.k + th * 3 * key);
+__global__ void record_kernel(Delta d, Weight a_log, Weight dt, Record* records, int n) {
+    const int w = (blockIdx.x * blockDim.x + threadIdx.x) / 32, lane = threadIdx.x & 31;
+    if (w >= n * heads) { return; }
+    const int h = w % heads;
+    float sums[4] = {};
 #pragma unroll
-        for (int i = 0; i < kWords; ++i) { z.k[i] = k[i * kThreads + tid]; }
-        if constexpr (Output) { z.q = reinterpret_cast<const unsigned*>(d.q + th * key)[tid]; }
-    };
-    const auto fetch_scalars = [&](Token& z, int t) {
-        if (t >= last) { return; }
-        const std::int64_t th = t * heads + h;
+    for (int i = 0; i < key / 32; ++i) {
+        const int c = 32 * i + lane;
 #pragma unroll
         for (int r = 0; r < 3; ++r) {
-            z.beta[r] = d.beta[3 * th + r];
-            if (v_row >= 0) { z.v[r] = d.v[(3 * th + r) * value + v_row]; }
+            const float k = get(d.k, (3 * w + r) * key + c);
+            sums[r] += k * k;
         }
-        z.decay = d.decay[th];
-    };
-    // Two values a thread: 64 threads a key, whose two warps leave the two halves of its square.
-    const auto stage = [&](const Token& z, int at) {
-#pragma unroll
-        for (int i = 0; i < kWords; ++i) {
-            const int word = i * kThreads + tid, r = word / (key / 2), c = word % (key / 2);
-            const float2 f                                = pair_of(z.k[i]);
-            *reinterpret_cast<float2*>(&ks[at][r][2 * c]) = f;
-            const float sum                               = warp_sum(f.x * f.x + f.y * f.y);
-            if (!(tid & 31)) { squares[at][r][c / 32] = sum; }
-        }
-        if constexpr (Output) {
-            const float2 f                               = pair_of(z.q);
-            *reinterpret_cast<float2*>(&qs[at][2 * tid]) = f;
-            const float sum                              = warp_sum(f.x * f.x + f.y * f.y);
-            if (!(tid & 31)) { squares[at][3][tid / 32] = sum; }
-        }
-    };
-    const auto run = [&](Token& z, int t) {
-        const int at = t & 1;
-        // The caller staged token t. Its scalars stay in this thread's registers.
-        const float decay = decay_of(__bfloat162float(z.decay), rate, bias);
-#pragma unroll
-        for (int i = 0; i < key; ++i) { s[i] *= decay; }
-#pragma unroll 1
-        for (int r = 0; r < 3; ++r) {
-            const float inv = rsqrtf(squares[at][r][0] + squares[at][r][1] + 1e-6f);
-            float dot       = 0.f;
-#pragma unroll
-            for (int i = 0; i < key; i += 4) {
-                const float4 f = *reinterpret_cast<const float4*>(&ks[at][r][i]);
-                dot            = fmaf(f.x, s[i], dot);
-                dot            = fmaf(f.y, s[i + 1], dot);
-                dot            = fmaf(f.z, s[i + 2], dot);
-                dot            = fmaf(f.w, s[i + 3], dot);
-            }
-            const B target    = r == 0 ? z.v[0] : r == 1 ? z.v[1] : z.v[2];
-            const B gate      = r == 0 ? z.beta[0] : r == 1 ? z.beta[1] : z.beta[2];
-            const float err   = (v_row >= 0 ? __bfloat162float(target) : 0.f) - dot * inv;
-            const float scale = sigmoid(__bfloat162float(gate)) * err * inv;
-#pragma unroll
-            for (int i = 0; i < key; i += 4) {
-                const float4 f = *reinterpret_cast<const float4*>(&ks[at][r][i]);
-                s[i]           = fmaf(scale, f.x, s[i]);
-                s[i + 1]       = fmaf(scale, f.y, s[i + 1]);
-                s[i + 2]       = fmaf(scale, f.z, s[i + 2]);
-                s[i + 3]       = fmaf(scale, f.w, s[i + 3]);
-            }
-        }
-        if constexpr (Output) {
-            float dot = 0.f;
-#pragma unroll
-            for (int i = 0; i < key; i += 4) {
-                const float4 f = *reinterpret_cast<const float4*>(&qs[at][i]);
-                dot            = fmaf(f.x, s[i], dot);
-                dot            = fmaf(f.y, s[i + 1], dot);
-                dot            = fmaf(f.z, s[i + 2], dot);
-                dot            = fmaf(f.w, s[i + 3], dot);
-            }
-            const float square = squares[at][3][0] + squares[at][3][1];
-            d.out[std::int64_t(t * heads + h) * value + tid] =
-                __float2bfloat16_rn(dot * rsqrtf(key * (square + 1e-6f)));
-        }
-    };
-    // Tokens alternate between two register sets and two buffers. A set's keys load from the moment
-    // it was last staged, two tokens ahead, and its scalars from its last run.
-    Token even{}, odd{};
-    fetch_keys(even, first);
-    fetch_keys(odd, first + 1);
-    fetch_scalars(even, first);
-    fetch_scalars(odd, first + 1);
-    static_assert(kSpan % 2 == 0);
-    stage(even, 0);
-    fetch_keys(even, first + 2);
-    for (int t = first; t < last; t += 2) {
-        if (t + 1 < last) {
-            stage(odd, 1);
-            fetch_keys(odd, t + 3);
-        }
-        __syncthreads(); // both tokens' keys are in place
-        run(even, t);
-        fetch_scalars(even, t + 2);
-        if (t + 1 < last) {
-            run(odd, t + 1);
-            fetch_scalars(odd, t + 3);
-        }
-        __syncthreads(); // every thread has read both
-        if (t + 2 < last) {
-            stage(even, 0);
-            fetch_keys(even, t + 4);
-        }
+        const float q = get(d.q, w * key + c);
+        sums[3] += q * q;
     }
-    if constexpr (!Output) {
-        auto* to = reinterpret_cast<float4*>(
-            maps + (std::int64_t(span * heads + h) * kColumns + tid) * key);
 #pragma unroll
-        for (int i = 0; i < key / 4; ++i) {
-            to[i] = make_float4(s[4 * i], s[4 * i + 1], s[4 * i + 2], s[4 * i + 3]);
-        }
-    }
+    for (float& s : sums) { s = warp_sum(s); }
+    if (lane) { return; }
+    Record r;
+    r.decay = decay_of(get(d.decay, w), get(a_log, h), get(dt, h));
+    r.b0 = sigmoid(get(d.beta, 3 * w)), r.b1 = sigmoid(get(d.beta, 3 * w + 1));
+    r.b2 = sigmoid(get(d.beta, 3 * w + 2));
+    r.i0 = rsqrtf(sums[0] + 1e-6f), r.i1 = rsqrtf(sums[1] + 1e-6f), r.i2 = rsqrtf(sums[2] + 1e-6f);
+    r.qn = rsqrtf(key * (sums[3] + 1e-6f));
+    records[w] = r;
 }
 
-// Block (head, strip): kStrip rows of the head's state through the spans in order, S[v] <-
-// N[v] + sum_j S[v][j] M[j]. Thread (v, g) keeps eight keys of row v. M's rows pass through shared
-// memory 32 at a time, the next ones and the next span's N already on their way.
-__global__ void __launch_bounds__(kStrip* key / 8)
-    pass_kernel(float* state, float* states, const float* maps, int spans) {
-    constexpr int kRows = 32, kThreads = kStrip * key / 8, kPieces = key / kRows;
-    constexpr int kLoads = kRows * key / 4 / kThreads;
-    __shared__ __align__(16) float ss[kStrip][key];
-    __shared__ __align__(16) float ms[kRows][key];
-    const int h = blockIdx.x, strip = blockIdx.y * kStrip, tid = threadIdx.x;
-    const int v = tid / (key / 8), g = tid % (key / 8);
-    auto* own          = reinterpret_cast<float4*>(state + ((h * value + strip + v) * key + 8 * g));
-    const auto map_row = [&](int span, int row) {
-        return maps + (std::int64_t(span * heads + h) * kColumns + row) * key;
-    };
-    float4 rows[kLoads], n0, n1;
-    const auto fetch_rows = [&](int piece) { // of every span's kPieces
-        if (piece >= spans * kPieces) { return; }
-        const auto* from =
-            reinterpret_cast<const float4*>(map_row(piece / kPieces, piece % kPieces * kRows));
+// Block (head, Rows rows of its state): kLanes lanes a row, lane l keeping keys l + kLanes j.
+// kStage tokens at a time wait in shared memory as FP32 (their keys, query, the block's
+// targets and their record) while the next kStage arrive in registers.
+constexpr int kLanes = 8, kStage = 8, kKeys = key / kLanes;
+
+template <int Rows>
+struct Stage {
+    float k[kStage][3][key], q[kStage][key], v[kStage][3][Rows];
+    Record record[kStage];
+};
+
+template <int Rows>
+__global__ void __launch_bounds__(Rows* kLanes)
+    scan_kernel(Delta d, const Record* records, float* state, int n) {
+    constexpr int kThreads = Rows * kLanes, kTargets = Rows / 8;
+    constexpr int kUnits = 3 * key / 8 + key / 8 + 3 * kTargets + sizeof(Record) / 16; // 16 bytes
+    constexpr int kLoads = (kStage * kUnits + kThreads - 1) / kThreads;
+    static_assert(Rows % 8 == 0 && sizeof(Stage<Rows>) * 2 <= 48 * 1024);
+    __shared__ __align__(16) Stage<Rows> stages[2];
+    const int h = blockIdx.x, first = blockIdx.y * Rows, tid = threadIdx.x;
+    const int l = tid % kLanes, at = tid / kLanes, row = first + at;
+    float s[kKeys];
+    float* own = state + (std::int64_t(h) * value + row) * key + l;
 #pragma unroll
-        for (int i = 0; i < kLoads; ++i) { rows[i] = from[i * kThreads + tid]; }
-    };
-    const auto fetch_offset = [&](int span) {
-        if (span >= spans) { return; }
-        const auto* from = reinterpret_cast<const float4*>(map_row(span, key + strip + v) + 8 * g);
-        n0 = from[0], n1 = from[1];
-    };
-    float4 a = own[0], b = own[1];
-    fetch_rows(0);
-    fetch_offset(0);
-    for (int span = 0; span < spans; ++span) {
-        auto* keep = reinterpret_cast<float4*>(
-            states + (std::int64_t(span * heads + h) * value + strip + v) * key + 8 * g);
-        keep[0] = a, keep[1] = b;
-        *reinterpret_cast<float4*>(&ss[v][8 * g])     = a;
-        *reinterpret_cast<float4*>(&ss[v][8 * g + 4]) = b;
-        a = n0, b = n1;
-        fetch_offset(span + 1);
-#pragma unroll 1
-        for (int piece = 0; piece < kPieces; ++piece) {
+    for (int i = 0; i < kKeys; ++i) { s[i] = own[i * kLanes]; }
+    uint4 loads[kLoads];
+    const auto fetch = [&](int stage) {
 #pragma unroll
-            for (int i = 0; i < kLoads; ++i) {
-                reinterpret_cast<float4*>(ms)[i * kThreads + tid] = rows[i];
+        for (int i = 0; i < kLoads; ++i) {
+            const int unit = i * kThreads + tid, j = unit / kUnits, u = unit % kUnits;
+            const int t    = stage * kStage + j;
+            loads[i]       = make_uint4(0, 0, 0, 0);
+            if (unit >= kStage * kUnits || t >= n) { continue; }
+            const std::int64_t th = std::int64_t(t) * heads + h;
+            const uint4* from;
+            if (u < 3 * key / 8) {
+                from = reinterpret_cast<const uint4*>(d.k + th * 3 * key) + u;
+            } else if (u < 4 * key / 8) {
+                from = reinterpret_cast<const uint4*>(d.q + th * key) + (u - 3 * key / 8);
+            } else if (const int x = u - 4 * key / 8; x < 3 * kTargets) {
+                const B* targets = d.v + (3 * th + x / kTargets) * value + first;
+                from = reinterpret_cast<const uint4*>(targets) + x % kTargets;
+            } else {
+                from = reinterpret_cast<const uint4*>(records + th) + (x - 3 * kTargets);
             }
-            __syncthreads(); // the rows are in place, and with the first of them the state
-            fetch_rows(span * kPieces + piece + 1);
-#pragma unroll
-            for (int j = 0; j < kRows; j += 4) {
-                const float4 w   = *reinterpret_cast<const float4*>(&ss[v][piece * kRows + j]);
-                const float c[4] = {w.x, w.y, w.z, w.w};
-#pragma unroll
-                for (int i = 0; i < 4; ++i) {
-                    const float4 p = *reinterpret_cast<const float4*>(&ms[j + i][8 * g]);
-                    const float4 q = *reinterpret_cast<const float4*>(&ms[j + i][8 * g + 4]);
-                    a.x = fmaf(c[i], p.x, a.x), a.y = fmaf(c[i], p.y, a.y);
-                    a.z = fmaf(c[i], p.z, a.z), a.w = fmaf(c[i], p.w, a.w);
-                    b.x = fmaf(c[i], q.x, b.x), b.y = fmaf(c[i], q.y, b.y);
-                    b.z = fmaf(c[i], q.z, b.z), b.w = fmaf(c[i], q.w, b.w);
-                }
-            }
-            __syncthreads();
+            loads[i] = *from;
         }
+    };
+    const auto put = [&](Stage<Rows>& z) {
+#pragma unroll
+        for (int i = 0; i < kLoads; ++i) {
+            const int unit = i * kThreads + tid, j = unit / kUnits, u = unit % kUnits;
+            if (unit >= kStage * kUnits) { continue; }
+            const uint4 w = loads[i];
+            float* to;
+            if (u < 3 * key / 8) {
+                to = &z.k[j][0][0] + 8 * u;
+            } else if (u < 4 * key / 8) {
+                to = &z.q[j][0] + 8 * (u - 3 * key / 8);
+            } else if (const int x = u - 4 * key / 8; x < 3 * kTargets) {
+                to = &z.v[j][x / kTargets][0] + 8 * (x % kTargets);
+            } else {
+                reinterpret_cast<uint4*>(&z.record[j])[x - 3 * kTargets] = w;
+                continue;
+            }
+            const float2 a = pair_of(w.x), b = pair_of(w.y), c = pair_of(w.z), e = pair_of(w.w);
+            reinterpret_cast<float4*>(to)[0] = make_float4(a.x, a.y, b.x, b.y);
+            reinterpret_cast<float4*>(to)[1] = make_float4(c.x, c.y, e.x, e.y);
+        }
+    };
+    // Each lane owns four of delta_kernel's 32 partial sums. The first two
+    // butterfly steps are local, the other three stay within the eight-lane row.
+    const auto dot = [&](const float* x) {
+        float a[4] = {};
+#pragma unroll
+        for (int i = 0; i < kKeys; ++i) { a[i % 4] = fmaf(x[l + kLanes * i], s[i], a[i % 4]); }
+        float sum = (a[0] + a[2]) + (a[1] + a[3]);
+#pragma unroll
+        for (int m = kLanes / 2; m; m >>= 1) { sum += __shfl_xor_sync(0xffffffff, sum, m); }
+        return sum;
+    };
+    const auto step = [&](const Stage<Rows>& z, int j, int t) {
+        const Record& r = z.record[j];
+#pragma unroll
+        for (float& x : s) { x *= r.decay; }
+        const auto& k = z.k[j];
+        const float inv[3] = {r.i0, r.i1, r.i2}, beta[3] = {r.b0, r.b1, r.b2};
+#pragma unroll
+        for (int u = 0; u < 3; ++u) {
+            const float err = z.v[j][u][at] - dot(k[u]) * inv[u];
+            const float scale = beta[u] * err * inv[u];
+#pragma unroll
+            for (int i = 0; i < kKeys; ++i) { s[i] = fmaf(scale, k[u][l + kLanes * i], s[i]); }
+        }
+        const float out = dot(z.q[j]) * r.qn;
+        if (l == 0) {
+            d.out[(std::int64_t(t) * heads + h) * value + row] = __float2bfloat16_rn(out);
+        }
+    };
+    fetch(0);
+    put(stages[0]);
+    __syncthreads();
+    for (int stage = 0; stage * kStage < n; ++stage) {
+        fetch(stage + 1);
+        const auto& z = stages[stage & 1];
+#pragma unroll 1
+        for (int j = 0, t = stage * kStage; j < kStage && t < n; ++j, ++t) { step(z, j, t); }
+        put(stages[(stage + 1) & 1]); // read by the stage before, which every warp has left
+        __syncthreads();
     }
-    own[0] = a, own[1] = b;
+#pragma unroll
+    for (int i = 0; i < kKeys; ++i) { own[i * kLanes] = s[i]; }
 }
 
 template <int Dim>
@@ -302,9 +229,9 @@ B* convolve(B* x, Weight weights, B* past, B* edges, int n, cudaStream_t stream)
 } // namespace
 
 std::size_t span_workspace_bytes(int n) {
-    const std::size_t spans = (n + kSpan - 1) / kSpan, segments = (n + kSegment - 1) / kSegment;
+    const std::size_t segments = (n + kSegment - 1) / kSegment;
     return 256 + std::max(3 * (segments + 1) * (3072 + 9216 + 4608) * sizeof(B),
-                          spans * heads * key * (kColumns + value) * sizeof(float));
+                          std::size_t(n) * heads * sizeof(Record));
 }
 
 void delta_spans(const Layer& l, Delta d, B* conv, float* state, void* workspace, int n,
@@ -314,15 +241,18 @@ void delta_spans(const Layer& l, Delta d, B* conv, float* state, void* workspace
     edges           = convolve<3072>(d.q, l.q_conv, conv, edges, n, stream);
     edges           = convolve<9216>(d.k, l.k_conv, conv + 3 * 3072, edges, n, stream);
     (void)convolve<4608>(d.v, l.v_conv, conv + 3 * (3072 + 9216), edges, n, stream);
-    const int spans = (n + kSpan - 1) / kSpan;
-    auto* states    = reinterpret_cast<float*>(base);
-    auto* maps      = states + std::int64_t(spans) * state_values;
-    transition_kernel<false>
-        <<<dim3(heads, spans), kColumns, 0, stream>>>(d, l.a_log, l.dt, states, maps, n);
-    pass_kernel<<<dim3(heads, value / kStrip), kStrip * key / 8, 0, stream>>>(state, states, maps,
-                                                                              spans);
-    transition_kernel<true>
-        <<<dim3(heads, spans), value, 0, stream>>>(d, l.a_log, l.dt, states, maps, n);
+    auto* records = reinterpret_cast<Record*>(base);
+    record_kernel<<<(n * heads + 7) / 8, 256, 0, stream>>>(d, l.a_log, l.dt, records, n);
+    // 16 rows a block while those blocks fit on the SMs at once; 32 when they would not, which
+    // halves what the blocks stage.
+    const int sms = ops::detail::current_device_multiprocessors(80);
+    if (heads * (value / 16) <= sms) {
+        scan_kernel<16>
+            <<<dim3(heads, value / 16), 16 * kLanes, 0, stream>>>(d, records, state, n);
+    } else {
+        scan_kernel<32>
+            <<<dim3(heads, value / 32), 32 * kLanes, 0, stream>>>(d, records, state, n);
+    }
     CUDA_CHECK(cudaGetLastError());
 }
 
