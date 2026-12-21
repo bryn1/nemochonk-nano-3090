@@ -749,23 +749,37 @@ struct Executor::Impl {
         }
     }
 
-    // Token t's `rows` products start at value t * stride of `out`.
+    // Token t's `rows` products start at value t * stride of `out`. A call over more tokens than
+    // the shipped 2048-token grid would not leave bit-identical products: cuBLAS chooses its k-split
+    // from the shape, and the split's reduction order is the answer's last bits. The call is a
+    // replay of the grid's, slice for slice, and a tail of at most `projection_tokens` tokens takes
+    // the fused projection the grid's last chunk would take.
     void wide_linear(Weight w, const B* x, void* out, int stride, int rows, int cols, int n,
                      bool fp32) {
-        if (fp16) {
-            kernels::linear_fp16(w, x, out, stride, rows, cols, n, fp32, products32.p, stream);
-            return;
+        for (int first = 0; first < n; first += int(kKeptTokens)) {
+            const int part = std::min(int(kKeptTokens), n - first);
+            const B* in    = x + std::int64_t(first) * cols;
+            void* dst      = fp32 ? static_cast<void*>(static_cast<float*>(out) +
+                                                                std::int64_t(first) * stride)
+                                  : static_cast<void*>(static_cast<B*>(out) +
+                                                       std::int64_t(first) * stride);
+            if (part <= kernels::projection_tokens && cols % 256 == 0) {
+                const kernels::Projection one{Matrix{w}, dst, rows, fp32};
+                kernels::project(&one, 1, in, cols, part, stream);
+            } else if (fp16) {
+                kernels::linear_fp16(w, in, dst, stride, rows, cols, part, fp32, products32.p,
+                                     stream);
+            } else if (!tensor_cores) {
+                kernels::linear_fp32(w, in, dst, stride, rows, cols, part, fp32,
+                                     static_cast<float*>(products32.p), blas.handle, stream);
+            } else {
+                const float alpha = 1.f, beta = 0.f;
+                check_blas(cublasGemmEx(blas.handle, CUBLAS_OP_T, CUBLAS_OP_N, rows, part, cols,
+                                        &alpha, w, CUDA_R_16BF, cols, in, CUDA_R_16BF, cols, &beta,
+                                        dst, fp32 ? CUDA_R_32F : CUDA_R_16BF, stride,
+                                        CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT));
+            }
         }
-        if (!tensor_cores) {
-            kernels::linear_fp32(w, x, out, stride, rows, cols, n, fp32,
-                                 static_cast<float*>(products32.p), blas.handle, stream);
-            return;
-        }
-        const float alpha = 1.f, beta = 0.f;
-        check_blas(cublasGemmEx(blas.handle, CUBLAS_OP_T, CUBLAS_OP_N, rows, n, cols, &alpha, w,
-                                CUDA_R_16BF, cols, x, CUDA_R_16BF, cols, &beta, out,
-                                fp32 ? CUDA_R_32F : CUDA_R_16BF, stride, CUBLAS_COMPUTE_32F,
-                                CUBLAS_GEMM_DEFAULT));
     }
 
     // Several matrices over one input: in one launch for a few tokens.
@@ -982,6 +996,30 @@ struct Executor::Impl {
 
     // A call whose pairs run one by one, in two stages around the transfer of missing experts.
     static bool narrow(int n) { return n * selected < kernels::grouped_pairs; }
+
+    // The chunk starts of a prompt call. A chunk wider than the shipped 2048-token grid yields its
+    // last tokens to a chunk of their own when fewer than kernels::span_tokens of them would
+    // remain: the grid routes several stages by a call's width - projections fuse to project() at
+    // projection_tokens tokens, the experts run the narrow kernel below 16, the recurrent scan
+    // takes its trail path below kernels::span_tokens, attention splits its KV below 42 - and the
+    // shortened tail keeps every row through the kernel its grid would run it in. The stages that
+    // stay wide (the grouped experts, the spans of the scan, the attention's single piece) write
+    // each row's product independently of how many rows share the launch. A call of at most one
+    // grid chunk, which is the shipped build's every prompt call, keeps its grid: the rule only
+    // shortens chunks longer than the grid. Starts past the kSpanChunks-th fit no span.
+    static int chunk_plan(int n, int chunk, int* starts) {
+        int count = 0;
+        for (int row = 0; row < n && count < int(kSpanChunks) + 2; ++count) {
+            starts[count] = row;
+            int m = std::min(chunk, n - row);
+            if (m > int(kKeptTokens)) {
+                const int rest = m % int(kKeptTokens);
+                if (rest > 0 && rest < kernels::span_tokens) { m -= rest; }
+            }
+            row += m;
+        }
+        return count;
+    }
 
     void route(const Layer& l, const B* in, B* down, int n) {
         auto* ids  = static_cast<int*>(indices.p);
@@ -1222,6 +1260,18 @@ struct Executor::Impl {
     // Images arrive one chunk at a time (inject()).
     void run(Parts parts, int n, int limit, int rows, int first) {
         const int chunk = std::min(n, int(options.prefill_chunk));
+        // The grid of this call's chunk starts; the caller wrote their positions to `at`, one each.
+        // One sequence's prompt calls take chunk_plan's; the batch's calls of a few tokens each
+        // keep the plain chunks, which is what their own position write planned.
+        int starts[kSpanChunks + 2];
+        const int starts_n =
+            parts.size() == 1 ? chunk_plan(n, chunk, starts)
+                              : [&] {
+                                    int c = 0;
+                                    for (int row = 0; row < n && c < int(kSpanChunks) + 2;
+                                         row += chunk) { starts[c++] = row; }
+                                    return c;
+                                }();
         auto* residual  = span_rows ? span_rows : static_cast<float*>(streams.p);
         auto* ids       = static_cast<int*>(tokens.p);
         auto* at        = static_cast<int*>(position.p);
@@ -1293,15 +1343,17 @@ struct Executor::Impl {
         for (const Layer& l : model.layers) {
             decoded.clear();
             decoded_end = 0;
-            for (int row = 0; row < n; row += chunk) {
-                const int m = std::min(chunk, n - row);
-                layer(l, residual + std::int64_t(row) * 3 * hidden, at + row / chunk, m,
+            for (int s = 0; s < starts_n; ++s) {
+                const int row = starts[s], m = (s + 1 < starts_n ? starts[s + 1] : n) - row;
+                layer(l, residual + std::int64_t(row) * 3 * hidden, at + s, m,
                       limit - n + row + m);
             }
         }
         keeps_decoded = false;
-        for (int row = 0; row < n; row += chunk) {
-            const int m = std::min(chunk, n - row), kept = row + m == n ? rows : 0;
+        for (int s = 0; s < starts_n; ++s) {
+            const int row  = starts[s];
+            const int m    = (s + 1 < starts_n ? starts[s + 1] : n) - row;
+            const int kept = row + m == n ? rows : 0;
             const int outputs = model.mtp ? m : kept;
             if (!outputs) { continue; }
             const kernels::Read readout{model.readout, model.norm, x};
@@ -1317,7 +1369,7 @@ struct Executor::Impl {
                                                      hidden * sizeof(B), hidden * sizeof(B),
                                                      count - 1, cudaMemcpyDeviceToDevice, stream));
                     }
-                    advance_draft(*part.sequence, ids + row + from, at + row / chunk + i,
+                    advance_draft(*part.sequence, ids + row + from, at + s + i,
                                   x + from * hidden, tmp, count, image);
                 }
             }
@@ -1391,8 +1443,13 @@ struct Executor::Impl {
         CUDA_CHECK(cudaMemcpyAsync(tokens.p, input.data(), input.size_bytes(),
                                    cudaMemcpyHostToDevice, stream));
         std::array<int, kSpanChunks> at{};
-        for (std::uint32_t i = 0; i < kSpanChunks; ++i) {
-            at[i] = int(seq.position + i * options.prefill_chunk);
+        {
+            int starts[kSpanChunks + 2];
+            const int starts_n = chunk_plan(int(input.size()),
+                                           std::min(int(input.size()),
+                                                    int(options.prefill_chunk)),
+                                           starts);
+            for (int s = 0; s < starts_n; ++s) { at[s] = int(seq.position + starts[s]); }
         }
         CUDA_CHECK(
             cudaMemcpyAsync(position.p, at.data(), sizeof(at), cudaMemcpyHostToDevice, stream));
