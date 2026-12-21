@@ -176,6 +176,23 @@ struct Executor::Impl {
     // (coded_span()). Every chunk computes the bits it would alone.
     static constexpr std::uint32_t kSpanChunks = 8;
     std::uint32_t span_tokens                  = 0;
+    // Beside an elastic expert cache the workspace and residual rows of kept_tokens stay reserved,
+    // enough for decoding and verification; a prompt call of more tokens borrows its residual rows
+    // and, past kept_tokens, the workspace of its chunk from the cache (borrow(), give_back()), so
+    // that the cache keeps that memory while the sequences decode. A fixed cache leaves all of them
+    // in the workspace. `span_rows` and `prompt_scratch`: the borrowed memory of the call that runs.
+    static constexpr std::uint32_t kKeptTokens = 2048;
+    std::uint32_t kept_tokens                  = 0;
+    bool borrows                               = false;
+    float* span_rows                           = nullptr;
+    B* prompt_scratch                          = nullptr;
+    // What the device keeps free beside the planned memory: the reserve of the CUDA graphs where
+    // this run captures them, else of the kernels CUDA loads at their first launch.
+    static constexpr std::size_t kGraphReserve  = std::size_t(320) << 20;
+    static constexpr std::size_t kKernelReserve = std::size_t(256) << 20;
+    [[nodiscard]] std::size_t launch_reserve() const {
+        return options.cuda_graphs ? kGraphReserve : kKernelReserve;
+    }
     // A verification keeps the state after each of its tokens, so that a round that rejects drafts
     // takes the one after its last kept token. With many sequences it keeps only the state before
     // the call (`replays`), and the kept tokens run again.
@@ -269,11 +286,9 @@ struct Executor::Impl {
                                 sizeof(unsigned));
             reserve(top, n * index_top * sizeof(int));
         }
-        // Three independent hidden-width slots, a latent vector and the larger of the
-        // mixer, dense and routed MLP workspaces. Reuse starts at a stream boundary. The mixer
-        // rounds its projections' tokens up to whole spans.
-        reserve(scratch, n * (3 * hidden + latent + selected * (width + latent)) * sizeof(B) +
-                             kernels::span_workspace_bytes(1));
+        kept_tokens = growing ? std::min<std::uint32_t>(std::uint32_t(n), kKeptTokens)
+                              : std::uint32_t(n);
+        reserve(scratch, scratch_bytes(kept_tokens));
         reserve(routing, kernels::expert_workspace_bytes(int(n)));
         if (m.vision) {
             const std::size_t cells = options.image_cells;
@@ -310,6 +325,7 @@ struct Executor::Impl {
         }
         if (options.expert_parallel) { plan_ranges(); }
         span_tokens = plan_span();
+        borrows     = growing && (span_tokens > n || kept_tokens < n);
         if (m.coded) {
             const std::int64_t band =
                 m.head.encoded() ? std::int64_t(kHeadRows) * hidden : 0;
@@ -317,7 +333,7 @@ struct Executor::Impl {
             reserve(words, std::max({m.coded_values, band, span}) * sizeof(B));
         }
         reserve(tokens, span_tokens * sizeof(int));
-        reserve(streams, span_tokens * span_row);
+        reserve(streams, std::size_t(borrows ? kept_tokens : span_tokens) * span_row);
         if (!ranges.empty()) {
             reserve(pack, input_bytes(int(n)));
             reserve(local, n * selected * sizeof(int));
@@ -345,6 +361,17 @@ struct Executor::Impl {
                     " MiB of attention caches and " + std::to_string(keep >> 20) +
                     " MiB kept free need more than the " + std::to_string(free >> 20) +
                     " MiB free beside the workspace; lower --max-concurrency or --max-context");
+            }
+            // The widest prompt call borrows its memory from a cache that can give back every slot
+            // but the delivery's two transfer banks.
+            const std::uint64_t held = ranges.empty() ? experts : ranges[0].second;
+            const std::uint64_t lent =
+                borrows ? borrowed_bytes(span_tokens) + 2 * expert_slot() * held : 0;
+            if (unbacked() + keep + lent > free) {
+                throw DeviceMemoryExhausted("Mistral 5: a prompt span of " +
+                                            std::to_string(span_tokens) +
+                                            " tokens needs more memory than the device keeps "
+                                            "beside the workspace; lower --prefill-chunk");
             }
         }
         if (!m.banks.empty()) {
@@ -603,6 +630,51 @@ struct Executor::Impl {
             }
         }
         return chunk;
+    }
+
+    // Three independent hidden-width slots, a latent vector and the larger of the mixer, dense and
+    // routed MLP workspaces of a call of `tokens`. Reuse starts at a stream boundary. The mixer
+    // rounds its projections' tokens up to whole spans.
+    std::size_t scratch_bytes(std::size_t tokens) const {
+        return tokens * (3 * hidden + latent + selected * (width + latent)) * sizeof(B) +
+               kernels::span_workspace_bytes(1);
+    }
+
+    // What a prompt call of `n` tokens borrows: its residual rows and, for a chunk wider than
+    // kept_tokens, the chunk's workspace after them.
+    std::size_t borrowed_bytes(std::uint32_t n) const {
+        const std::uint32_t chunk = std::min(n, options.prefill_chunk);
+        return std::size_t(n) * span_row + (chunk > kept_tokens ? scratch_bytes(chunk) : 0);
+    }
+
+    // Before a prompt call of `n` tokens, beside an elastic expert cache: its borrowed_bytes(), the
+    // cache giving memory back when the device keeps less than them and launch_reserve(). Empty, the
+    // cache whole again, when the cache has no more to give. Outside capture.
+    DeviceBuffer borrow(std::uint32_t n) {
+        const std::size_t bytes = borrowed_bytes(n), need = bytes + launch_reserve();
+        std::size_t free = 0, total = 0;
+        CUDA_CHECK(cudaMemGetInfo(&free, &total));
+        while (free < need &&
+               delivery->shrink_cache(std::max(need - free, std::size_t(64) << 20)) != 0) {
+            CUDA_CHECK(cudaMemGetInfo(&free, &total));
+        }
+        if (free >= need) {
+            try {
+                return DeviceBuffer(bytes);
+            } catch (const DeviceMemoryExhausted&) {
+                (void)cudaGetLastError(); // the failed allocation's error
+            }
+        }
+        delivery->grow_cache();
+        return {};
+    }
+
+    // After the call: its memory back to the expert cache, once the call's work is done.
+    void give_back(DeviceBuffer& borrowed) {
+        if (!borrowed.p) { return; }
+        CUDA_CHECK(ninfer::wait_for_stream(stream));
+        borrowed = DeviceBuffer();
+        delivery->grow_cache();
     }
 
     // The most values of one layer's coded matrices.
@@ -1150,10 +1222,10 @@ struct Executor::Impl {
     // Images arrive one chunk at a time (inject()).
     void run(Parts parts, int n, int limit, int rows, int first) {
         const int chunk = std::min(n, int(options.prefill_chunk));
-        auto* residual  = static_cast<float*>(streams.p);
+        auto* residual  = span_rows ? span_rows : static_cast<float*>(streams.p);
         auto* ids       = static_cast<int*>(tokens.p);
         auto* at        = static_cast<int*>(position.p);
-        auto* x         = static_cast<B*>(scratch.p);
+        auto* x         = prompt_scratch ? prompt_scratch : static_cast<B*>(scratch.p);
         B* y            = x + chunk * hidden;
         B* routed       = y + chunk * hidden;
         B* down         = routed + chunk * hidden;
@@ -1302,6 +1374,20 @@ struct Executor::Impl {
             throw std::invalid_argument("Invalid Mistral 5 token, context or logit range");
         }
         back(seq, seq.position + std::uint32_t(input.size()));
+        DeviceBuffer borrowed;
+        if (borrows && input.size() > kept_tokens) {
+            borrowed = borrow(std::uint32_t(input.size()));
+            if (!borrowed.p && kept_tokens < options.prefill_chunk) {
+                throw DeviceMemoryExhausted("Mistral 5: no device memory left for the workspace "
+                                            "of a prompt chunk; lower --prefill-chunk");
+            }
+            // The cache cannot lend a span's rows now: its chunks one after another, which
+            // compute the same bits.
+            for (; !borrowed.p && input.size() > options.prefill_chunk;
+                 input = input.subspan(options.prefill_chunk)) {
+                step(slot, input.first(options.prefill_chunk), 0);
+            }
+        }
         CUDA_CHECK(cudaMemcpyAsync(tokens.p, input.data(), input.size_bytes(),
                                    cudaMemcpyHostToDevice, stream));
         std::array<int, kSpanChunks> at{};
@@ -1315,9 +1401,17 @@ struct Executor::Impl {
             (n == 1 || verifies) && seq.next_image == seq.items.size()) {
             graphs[n - 1].launch(stream);
         } else {
+            span_rows = static_cast<float*>(borrowed.p);
+            if (borrowed.p && std::min(n, int(options.prefill_chunk)) > int(kept_tokens)) {
+                prompt_scratch = reinterpret_cast<B*>(static_cast<std::byte*>(borrowed.p) +
+                                                      std::size_t(n) * span_row);
+            }
             run(std::array{Part{&seq, 0, n, verifies ? trail(slot) : kernels::Trail{}}}, n,
                 int(seq.position) + n, int(rows), int(first));
+            span_rows      = nullptr;
+            prompt_scratch = nullptr;
         }
+        give_back(borrowed);
         seq.position += std::uint32_t(input.size());
     }
 
