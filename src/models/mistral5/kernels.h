@@ -72,7 +72,7 @@ void route(const float* logits, Weight bias, int* ids, float* weights, int n, cu
 // `workspace` (expert_workspace_bytes) serves the calls that group the pairs (experts.cu).
 void moe(const Layer& layer, const void* const* table, const int* ids, const float* weights,
          const B* input, B* intermediate, B* products, B* result, void* workspace, int n,
-         cudaStream_t stream);
+         cudaStream_t stream, bool fast = false);
 std::size_t expert_workspace_bytes(int n);
 // `table` (null: the layer's own experts on the device) holds `count` experts an alias, which the
 // IDs number. A pair whose ID is -1 leaves its product row alone.
@@ -83,7 +83,7 @@ void narrow_experts(const Layer& layer, const void* const* table, int count, con
 // The products of a call, narrow or grouped by its pairs.
 void expert_products(const Layer& layer, const void* const* table, int count, const int* ids,
                      const B* input, B* intermediate, B* products, void* workspace, int n,
-                     cudaStream_t stream);
+                     cudaStream_t stream, bool fast = false);
 // The rows of the pairs whose expert lies in [first, last) from another rank's products.
 void gather_rows(const B* rows, B* products, const int* ids, int first, int last, int n,
                  cudaStream_t stream);
@@ -96,7 +96,13 @@ void combine(const Layer& layer, const B* products, const float* weights, B* res
              cudaStream_t stream);
 void grouped_experts(const Layer& layer, const void* const* table, int count, const int* ids,
                      const B* input, B* intermediate, B* products, void* workspace, int n,
-                     cudaStream_t stream);
+                     cudaStream_t stream, bool fast = false);
+// grouped_experts' route for `fast` on the Ampere tier's cards (experts_i8.cu): int8 products,
+// the pairs grouped as moe_sort_routes leaves them.
+void i8_experts(const Layer& layer, const void* const* table, int count, const int* bounds,
+                const int* sorted, const int* active, const int* active_count, int slots,
+                const B* input, B* intermediate, B* products, int n, int routes,
+                cudaStream_t stream);
 
 struct Delta {
     B *q, *k, *v, *beta, *decay, *gate, *out;
@@ -195,6 +201,10 @@ inline constexpr std::int64_t matrix_bytes(const Matrix& m, std::int64_t rows, i
 
 // Rows [first, first + rows) of a coded or --dense-bits matrix as BF16 words.
 void decode(const Matrix& matrix, int first, int rows, int cols, B* out, cudaStream_t stream);
+
+// out <- `values` BF16 values (a whole number of 32-value blocks) as ggml Q8_0 blocks of 34 bytes,
+// for --fast-prefill's integer products.
+void round_q8_0(const B* x, std::int64_t values, void* out, cudaStream_t stream);
 
 // BF16 rows [rows][cols] to the --dense-bits layout in `packed` (rows_bytes of it), at load.
 void quantize_rows(const B* in, int rows, int cols, int bits, void* packed, cudaStream_t stream);

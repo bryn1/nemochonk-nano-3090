@@ -16,6 +16,7 @@
 
 #include "ninfer/ops/argmax.h"
 #include "ninfer/ops/linear.h"
+#include "ops/common/device_tier.h"
 #include "ops/linear/gguf/ggml_bridge.h"
 #include <cublas_v2.h>
 #include <algorithm>
@@ -115,6 +116,23 @@ struct Executor::Impl {
     std::vector<std::pair<Weight, std::int64_t>> decoded;
     std::int64_t decoded_end = 0;
     bool keeps_decoded       = false;
+    // --fast-prefill: a prompt's wide products of the text layers' matrices with BF16 outputs (not
+    // the router's FP32 ones) in integer arithmetic on the MMQ kernels, the weights rounded to
+    // ggml Q8_0 rows (`rounded`, each matrix once a layer) and the inputs to Q8_1. The products of
+    // a band of q8_band rows pass through an FP32 plane.
+    DeviceBuffer q8_weights, q8_input, q8_plane, q8_fixup;
+    std::vector<std::pair<Weight, std::int64_t>> rounded;
+    std::int64_t rounded_end = 0;
+    int q8_band              = 0;
+    bool integer_layers      = false;
+    // --fast-prefill: a prompt's grouped expert calls in int8 on the cards of the Ampere tier.
+    bool fast_experts = false;
+    // the call that runs is a prompt's (forward(), forward_pieces())
+    bool prompting = false;
+    static constexpr std::size_t kPlaneBytes = std::size_t(64) << 20;
+    static constexpr std::int64_t rounded_bytes(std::int64_t values) {
+        return (values / 32 * 34 + 255) / 256 * 256;
+    }
     // A wide call multiplies the head a band of rows at a time, either form, so that a 12-bit head
     // gives the products of the BF16 one.
     static constexpr int kHeadRows = 8192;
@@ -257,6 +275,26 @@ struct Executor::Impl {
         check_blas(cublasSetStream(blas.handle, stream));
         check_blas(cublasSetWorkspace(blas.handle, handle_workspace.p, handle_workspace.bytes));
         if (!tensor_cores) { reserve(products32, kernels::product_space * sizeof(float)); }
+        if (options.fast_prefill && integer_dense()) {
+            std::int64_t most = 0;
+            for (const Layer& l : model.layers) {
+                std::int64_t sum = 0;
+                for (const Matrix* w : {&l.q, &l.k, &l.v, &l.out, &l.decay, &l.beta, &l.gate,
+                                        &l.idx_q, &l.idx_k, &l.idx_w, &l.up, &l.down, &l.compress,
+                                        &l.expand}) {
+                    sum += *w ? rounded_bytes(w->values) : 0;
+                }
+                most = std::max(most, sum);
+            }
+            // The widest input a dense text product takes on the Nano geometry: the dense MLP's
+            // 12288 columns (down), over the GDP out, attention, routed width and latent rows.
+            constexpr int widest = std::max({hidden, heads * value, width, 12288, latent});
+            q8_band = std::max(128, int(kPlaneBytes / (n * sizeof(float))) / 128 * 128);
+            reserve(q8_weights, std::size_t(most));
+            reserve(q8_input, ops::gguf::matrix_activation_bytes(widest, int(n)));
+            reserve(q8_plane, std::size_t(q8_band) * n * sizeof(float));
+            reserve(q8_fixup, ops::gguf::matrix_fixup_capacity_bytes());
+        }
         reserve(branch, recurrent_bytes());
         reserve(logits, std::size_t(kMaxLogitRows) * vocab * sizeof(B));
         reserve(position, kSpanChunks * sizeof(int));
@@ -659,11 +697,64 @@ struct Executor::Impl {
         return base + decoded.back().second;
     }
 
+    // Dense projections run on the entry device. Volta and Turing keep FP16, and the A100
+    // class and RTX A6000 keep BF16. On two RTX A6000s, Q8 raised text prefill from 13.1 to
+    // 14.6 s with int8 experts. The RTX 3090 benefits from Q8 at the same compute capability.
+    bool integer_dense() const {
+        const auto& rank = device.entry();
+        return !fp16 && rank.compute_capability() != 80 &&
+               !std::string_view(rank.props.name).ends_with("RTX A6000") &&
+               ops::gguf::has_matrix_kernel(ops::gguf::GgmlType::Q8_0);
+    }
+
+    // The Q8_0 rows of matrix `w`, rounded at its first wide call of the layer.
+    const void* rounded_of(const Matrix& w, int rows, int cols) {
+        auto* base = static_cast<std::byte*>(q8_weights.p);
+        for (const auto& [data, at] : rounded) {
+            if (data == w.data) { return base + at; }
+        }
+        const std::int64_t values = std::int64_t(rows) * cols, bytes = rounded_bytes(values);
+        if (rounded_end + bytes > std::int64_t(q8_weights.bytes)) {
+            rounded.clear();
+            rounded_end = 0;
+        }
+        const B* words = w.encoded() ? words_of(w, 0, rows, cols) : static_cast<const B*>(w.data);
+        kernels::round_q8_0(words, values, base + rounded_end, stream);
+        rounded.emplace_back(w.data, rounded_end);
+        rounded_end += bytes;
+        return base + rounded.back().second;
+    }
+
+    // --fast-prefill's product of a text layer's matrix: Q8_0 weights and Q8_1 inputs, chunk by
+    // chunk of tokens and band by band of rows.
+    void integer_linear(const Matrix& w, const B* x, B* out, int rows, int cols, int n) {
+        using ops::gguf::GgmlType;
+        const auto* weights          = static_cast<const std::byte*>(rounded_of(w, rows, cols));
+        const std::int64_t row_bytes = cols / 32 * 34;
+        const int columns            = int(options.prefill_chunk);
+        for (int first = 0; first < n; first += columns) {
+            const int m = std::min(columns, n - first);
+            ops::gguf::quantize_matrix_activation(GgmlType::Q8_0, x + std::int64_t(first) * cols,
+                                                  cols, m, nullptr, q8_input.p, stream);
+            for (int row = 0; row < rows; row += q8_band) {
+                ops::gguf::matrix_product_bf16(
+                    GgmlType::Q8_0, weights + row * row_bytes, row_bytes,
+                    std::min(q8_band, rows - row), cols, q8_input.p, m,
+                    out + std::int64_t(first) * rows + row, rows,
+                    static_cast<float*>(q8_plane.p), q8_fixup.p, stream);
+            }
+        }
+    }
+
     void linear(const Matrix& w, const B* x, void* out, int rows, int cols, int n,
                 bool fp32 = false) {
         if (n <= kernels::projection_tokens && cols % 256 == 0) {
             const kernels::Projection one{w, out, rows, fp32};
             kernels::project(&one, 1, x, cols, n, stream);
+            return;
+        }
+        if (integer_layers && !fp32 && rows % 128 == 0 && cols % 512 == 0) {
+            integer_linear(w, x, static_cast<B*>(out), rows, cols, n);
             return;
         }
         const int band = &w == &model.head ? kHeadRows : rows;
@@ -938,7 +1029,7 @@ struct Executor::Impl {
     // number): a narrow call's in two stages around the transfer of the missing experts.
     static void held_products(const Layer& l, ExpertDelivery& from, const ExpertDelivery::Call& c,
                               int count, const int* ids, const B* x, B* intermediate, B* products,
-                              void* workspace, int n, cudaStream_t on) {
+                              void* workspace, int n, cudaStream_t on, bool fast) {
         const auto table = from.tables(l.bank);
         if (narrow(n)) {
             kernels::narrow_experts(l, table, count, c.cached_ids, x, intermediate, products, n,
@@ -949,7 +1040,7 @@ struct Executor::Impl {
         } else {
             from.await(on);
             kernels::expert_products(l, table, count, ids, x, intermediate, products, workspace,
-                                     n, on);
+                                     n, on, fast);
         }
     }
 
@@ -975,7 +1066,8 @@ struct Executor::Impl {
             const auto c = peer.delivery->begin(l.bank, mine, std::uint32_t(pairs), peer.stream);
             held_products(l, *peer.delivery, c, int(last - first), mine,
                           reinterpret_cast<const B*>(input), static_cast<B*>(peer.intermediate.p),
-                          static_cast<B*>(exchange->part(r)), peer.workspace.p, n, peer.stream);
+                          static_cast<B*>(exchange->part(r)), peer.workspace.p, n, peer.stream,
+                          fast_experts);
             exchange->reply(r, pairs * latent * sizeof(B), slot, peer.stream);
         }
     }
@@ -998,7 +1090,7 @@ struct Executor::Impl {
             // A narrow call's experts at hand run while the others arrive or the CPU computes them.
             held_products(l, *delivery, call, ranges.empty() ? experts : int(ranges[0].second),
                           ranges.empty() ? ids : static_cast<const int*>(local.p), down, tmp,
-                          products, routing.p, n, stream);
+                          products, routing.p, n, stream, fast_experts);
             if (call.cpu) {
                 kernels::take_rows(call.products, products, call.cached_ids, call.missing_ids,
                                    call.cpu, n, stream);
@@ -1217,17 +1309,23 @@ struct Executor::Impl {
             }
             if (!carries) { connect(residual, {}, n); }
         };
-        keeps_decoded = model.coded && n > chunk;
+        keeps_decoded  = model.coded && n > chunk;
+        integer_layers = options.fast_prefill && prompting && q8_weights.p;
+        fast_experts   = options.fast_prefill && prompting;
         for (const Layer& l : model.layers) {
             decoded.clear();
             decoded_end = 0;
+            rounded.clear();
+            rounded_end  = 0;
             for (int row = 0; row < n; row += chunk) {
                 const int m = std::min(chunk, n - row);
                 layer(l, residual + std::int64_t(row) * 3 * hidden, at + row / chunk, m,
                       limit - n + row + m);
             }
         }
-        keeps_decoded = false;
+        keeps_decoded  = false;
+        integer_layers = false;
+        fast_experts   = false;
         for (int row = 0; row < n; row += chunk) {
             const int m = std::min(chunk, n - row), kept = row + m == n ? rows : 0;
             const int outputs = model.mtp ? m : kept;
@@ -1557,7 +1655,9 @@ std::uint32_t Executor::position(std::uint32_t slot) const {
 }
 
 void Executor::forward(std::uint32_t slot, Tokens input, std::uint32_t rows, std::uint32_t) {
+    impl_->prompting = true;
     impl_->step(slot, input, rows);
+    impl_->prompting = false;
 }
 
 void Executor::score(std::uint32_t slot, Tokens input, std::size_t first, const LogitRows& take) {
@@ -1594,10 +1694,12 @@ void Executor::forward_prompt_branches(std::uint32_t slot, Tokens prompt, Tokens
 
 void Executor::forward_pieces(std::span<const Piece> pieces) {
     std::uint32_t row = 0;
+    impl_->prompting = true;
     for (const auto& p : pieces) {
         impl_->step(p.sequence, p.tokens, p.logits ? 1 : 0, row);
         row += p.logits;
     }
+    impl_->prompting = false;
 }
 
 void Executor::decode(Indices slots, Tokens input) {

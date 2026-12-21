@@ -610,10 +610,15 @@ std::size_t expert_workspace_bytes(int n) {
 
 void grouped_experts(const Layer& l, const void* const* table, int count, const int* ids,
                      const B* input, B* intermediate, B* products, void* workspace, int n,
-                     cudaStream_t stream) {
+                     cudaStream_t stream, bool fast) {
     const int pairs = n * selected;
     const auto r    = ops::gguf::moe_sort_routes(ids, pairs, count, workspace, stream);
     const int slots = std::min(pairs, count);
+    if (fast && ops::current_device_tier() == ops::DeviceTier::Ampere) {
+        i8_experts(l, table, count, r.bounds, r.sorted, r.active, r.active_count, slots, input,
+                   intermediate, products, n, selected, stream);
+        return;
+    }
     if (table && ops::current_device_volta()) {
         auto* space = static_cast<std::byte*>(workspace) +
                       round256(ops::gguf::moe_routing_bytes(experts, pairs));

@@ -382,6 +382,11 @@ std::string usage_text(const char* argv0) {
            "  --no-prefill-cublas-projections\n"
            "                                with --prefill-cublas, keep the attention and\n"
            "                                GDN input projections off that route\n"
+           "  --fast-prefill                lossy prompt routes past the defaults (Mistral 5:\n"
+           "                                Q8 dense products except on Volta, Turing,\n"
+           "                                A100-class and RTX A6000; routed experts in int8\n"
+           "                                on the Ampere tier). Decode keeps its usual routes.\n"
+           "                                Off by default\n"
            "  --rope-yarn                   past the model's native window, apply Qwen's\n"
            "                                YaRN at factor --max-context / native instead of\n"
            "                                unscaled RoPE\n"
@@ -701,6 +706,8 @@ Options parse_arguments(const std::vector<std::string>& arguments,
                     : std::optional(parse_u32(text, "mtp-attention-window", true));
         } else if (product::switch_option(arg, "prefill-cublas",
                                           [&](bool on) { options.prefill_cublas = on; })) {
+        } else if (product::switch_option(arg, "fast-prefill",
+                                          [&](bool on) { options.fast_prefill = on; })) {
         } else if (product::switch_option(arg, "prefill-cublas-projections", [&](bool on) {
                        options.prefill_cublas_projections = on;
                    })) {
