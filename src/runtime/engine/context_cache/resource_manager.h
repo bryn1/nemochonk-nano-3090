@@ -1052,7 +1052,7 @@ public:
                     for (std::uint32_t slot = 0; slot < catalog_count_; ++slot) {
                         const CatalogEntry& entry = catalog_[slot];
                         if (entry.state != CatalogState::Catalogued || !entry.handle ||
-                            private_has_active_edge(slot)) {
+                            private_has_active_edge(slot) || entry.keep_warm_pin) {
                             continue;
                         }
                         private_owners.push_back(&*entry.handle);
@@ -1358,6 +1358,7 @@ public:
         publication.publication_order = active.publication_order;
         migrate_observations(publication, result.summary, publication.retention);
         touch_catalog_entry(publication);
+        keep_warm_pin_slot(active.publication_slot);
         advance_revision(publication.revision);
         if (publication.session && active.update_session_index) {
             if (!publish_session(*publication.session, active.publication_slot, publication.id,
@@ -1440,6 +1441,7 @@ public:
         migrate_observations(publication, result.summary, active.retention);
         touch_catalog_entry(publication);
         advance_revision(publication.revision);
+        keep_warm_pin_slot(active.publication_slot);
         if (publication.session && active.update_session_index) {
             if (!publish_session(*publication.session, active.publication_slot, publication.id,
                                  publication.revision, active.publication_order)) {
@@ -1683,6 +1685,7 @@ public:
         migrate_observations(entry, summary, entry.retention);
         advance_revision(entry.revision);
         entry.handle.emplace(std::move(handle));
+        keep_warm_pin_slot(slot);
     }
 
     // Called with each catalogued continuation that a reserved transaction plans to evict or that
@@ -1701,6 +1704,43 @@ public:
 
     void set_slot_release_observer(SlotReleaseObserver observer) {
         slot_release_observer_ = std::move(observer);
+    }
+
+    // Keep-warm (MC 13707): finish-published private continuations of up to `slots` most
+    // recently finished sessions are pinned against every eviction, demotion and LRU path;
+    // the (N+1)-th finish rotates the oldest pin back to an ordinary owner. Set once at
+    // startup; 0 (default) leaves every path exactly as it was.
+    void set_keep_warm_slots(std::uint32_t slots) noexcept { keep_warm_slots_ = slots; }
+
+    // Pins a just-published (idle) entry and rotates the oldest older pin back to ordinary
+    // status when the budget is over: the rotation touches pins, never entries or active
+    // conversations. Called from every private publish; a no-op with the option off.
+    void keep_warm_pin_slot(std::uint32_t slot) {
+        if (keep_warm_slots_ == 0 || slot >= catalog_count_) { return; }
+        CatalogEntry& entry = catalog_[slot];
+        if (entry.state != CatalogState::Catalogued || !entry.handle) { return; }
+        // Re-publishing (a continuation consumed into an active turn and finished again, or a
+        // retained source published over) refreshes the pin's rotation rank: the conversation
+        // stays one of the most recently finished N it always was.
+        entry.keep_warm_pin   = true;
+        entry.keep_warm_order = ++keep_warm_seq_;
+        for (;;) {
+            std::uint32_t pinned = 0;
+            std::uint32_t oldest = kInvalidCatalogSlot;
+            std::uint64_t oldest_order = 0;
+            for (std::uint32_t cell = 0; cell < catalog_count_; ++cell) {
+                const CatalogEntry& other = catalog_[cell];
+                if (!other.keep_warm_pin) { continue; }
+                ++pinned;
+                if (oldest == kInvalidCatalogSlot || other.keep_warm_order < oldest_order) {
+                    oldest      = cell;
+                    oldest_order = other.keep_warm_order;
+                }
+            }
+            if (pinned <= keep_warm_slots_ || oldest == slot) { return; }
+            catalog_[oldest].keep_warm_pin   = false;
+            catalog_[oldest].keep_warm_order = 0;
+        }
     }
 
     void clear_after_program_cleanup() noexcept {
@@ -1774,6 +1814,13 @@ private:
         // continuation even clears the consumed source's history), so without this stamp every
         // conversation that is being continued normally would rank as the oldest owner.
         std::uint64_t last_touch_epoch = 0;
+        // Keep-warm (MC 13707): the entry's conversation finished and --keep-warm asked the
+        // Engine to keep it warm. The plan gather, the idle-owner pick, the stale-resident
+        // sweep and the private release guard all treat the pin like a graft's explicit
+        // credit: no eviction, demotion or LRU path drops the entry. The oldest pin rotates
+        // out when a newer session finishes. Meaningful only while Catalogued.
+        bool keep_warm_pin    = false;
+        std::uint64_t keep_warm_order = 0;
     };
 
     struct SharedCatalogEntry {
@@ -2244,6 +2291,8 @@ private:
         entry.retention         = RetentionClass::RecentPrivate;
         entry.publication_order = 0;
         entry.last_touch_epoch  = 0;
+        entry.keep_warm_pin     = false;
+        entry.keep_warm_order   = 0;
         advance_revision(entry.revision);
     }
 
@@ -2352,7 +2401,7 @@ private:
         for (std::uint32_t slot = 0; slot < catalog_count_; ++slot) {
             const CatalogEntry& entry = catalog_[slot];
             if (entry.state != CatalogState::Catalogued || !entry.handle ||
-                private_has_active_edge(slot) || !eligible(*entry.handle)) {
+                private_has_active_edge(slot) || entry.keep_warm_pin || !eligible(*entry.handle)) {
                 continue;
             }
             consider(false, slot, owner_recency_epoch(entry), entry.id);
@@ -2376,7 +2425,7 @@ private:
     bool release_private_owner(Program& program, std::uint32_t slot) {
         CatalogEntry& entry = catalog_[slot];
         if (entry.state != CatalogState::Catalogued || !entry.handle ||
-            private_has_active_edge(slot)) {
+            private_has_active_edge(slot) || entry.keep_warm_pin) {
             return false;
         }
         const std::uint32_t checkpoints = continuation_checkpoint_count(entry.summary);
@@ -2455,7 +2504,7 @@ private:
         for (std::uint32_t slot = 0; slot < catalog_count_; ++slot) {
             const CatalogEntry& entry = catalog_[slot];
             if (entry.state != CatalogState::Catalogued || !entry.handle ||
-                private_has_active_edge(slot)) {
+                private_has_active_edge(slot) || entry.keep_warm_pin) {
                 continue;
             }
             // Never the source this request materialized from.  A Retain source already holds an
@@ -4436,6 +4485,8 @@ private:
     CapturePlanner capture_planner_;
     EvictionObserver eviction_observer_;
     SlotReleaseObserver slot_release_observer_;
+    std::uint32_t keep_warm_slots_ = 0;
+    std::uint64_t keep_warm_seq_   = 0;
     RuntimeStats context_stats_;
     std::uint64_t next_continuation_id_  = 1;
     std::uint64_t next_shared_prefix_id_ = 1;

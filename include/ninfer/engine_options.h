@@ -272,6 +272,11 @@ struct ContextCacheOptions {
     HybridPrefixCacheOptions hybrid;
     // Extra Device checkpoint StateImage slots H. Total Device StateImage capacity is C + H.
     std::optional<std::uint32_t> device_state_slots;
+    // Keep-warm: pin the device states of up to N most recently finished sessions' private
+    // continuations with the credit grafts use, so no eviction, demotion or LRU path can drop
+    // them; the oldest pin rotates out when the (N+1)-th session finishes. Default 0 = off:
+    // every cache path behaves exactly as if the option were absent.
+    std::uint32_t keep_warm = 0;
     // Legacy mode, Qwen3.5-core models: min(C,8) more Device StateImages, outside the catalog,
     // keep the state at the token where a stop string's match began, so a turn that the stop
     // string ends rounds later resumes its next turn from there. Past eight requests the requests

@@ -711,6 +711,9 @@ void OperationalLog::engine_capacity(const GenerationService& service) const {
             *cache.max_private_continuations, *cache.max_shared_prefixes,
             *cache.max_long_anchors_per_continuation,
             cache.automatic_long_anchors ? " automatic" : "");
+        if (cache.keep_warm != 0) {
+            logger_->info("keep-warm: {} slots", cache.keep_warm);
+        }
         if (memory.host_cache_budget_bytes != 0) {
             // Both unit costs and the count the budget bought, so an operator can check the split
             // against the RAM they granted rather than reconstruct it from the slot count.

@@ -180,6 +180,7 @@ public:
             // it from being inherited by the next session in the cell.
             resources_.set_slot_release_observer(
                 [this](std::uint32_t slot) { clear_slot_session(slot); });
+            resources_.set_keep_warm_slots(options.context_cache.keep_warm);
         }
         std::promise<void> startup;
         std::future<void> started = startup.get_future();

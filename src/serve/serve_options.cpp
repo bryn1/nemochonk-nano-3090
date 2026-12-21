@@ -435,6 +435,9 @@ std::string serve_usage_text(const char* argv0) {
            "  --device-state-slots N        checkpoint states on the device beyond the\n"
            "                                active lanes (default min(max-concurrency,8))\n"
            "  --host-state-slots N          pinned host checkpoint states (default 8)\n"
+           "  --keep-warm N                 pin the device states of up to N most recently\n"
+           "                                finished idle sessions against eviction (the\n"
+           "                                oldest pin rotates; default 0 = off)\n"
            "  --host-kv-mib N               pinned host KV in MiB (default 8192)\n"
            "  --host-cache-mib N            one pinned host RAM ceiling instead of the two\n"
            "                                above: host states for every checkpoint the\n"
@@ -1211,6 +1214,11 @@ ServeOptions parse_serve_arguments(bool artifact_given, const std::vector<std::s
             options.context_cache.device_state_slots = static_cast<std::uint32_t>(
                 parse_nonnegative_int(require_value("--device-state-slots"), "device-state-slots"));
             context_capacity_explicit = true;
+            continue;
+        }
+        if (arg == "--keep-warm") {
+            options.context_cache.keep_warm = static_cast<std::uint32_t>(
+                parse_nonnegative_int(require_value("--keep-warm"), "keep-warm"));
             continue;
         }
         if (arg == "--host-state-slots") {
