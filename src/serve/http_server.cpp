@@ -912,6 +912,7 @@ void HttpServer::handle_slots(const httplib::Request& req, httplib::Response& re
         slots.push_back({{"id", index},
                          {"is_processing", state.processing},
                          {"retained", state.retained},
+                         {"keep_warm", state.keep_warm},
                          {"session_digest", state.session_digest},
                          {"checkpoints", std::move(checkpoints)},
                          {"n_ctx", context},
@@ -964,6 +965,8 @@ void HttpServer::handle_cache_clear(const httplib::Request& req, httplib::Respon
 // llama.cpp-shaped session persistence: POST /slots/{id}?action=save|restore|erase with
 // {"filename": NAME} for save and restore and an optional {"if_digest": DIGEST} precondition on
 // save and erase. Enabled only by --slot-save-path; names are confined to that directory.
+// action=warm|cool (MC 13719) designates or cools the cell's retained session for --keep-warm;
+// it touches no file, so it alone does not require --slot-save-path.
 void HttpServer::handle_slot_action(const httplib::Request& req, httplib::Response& res) {
     const auto fail = [&res](int status, std::string code, std::string message) {
         ApiError error;
@@ -973,11 +976,6 @@ void HttpServer::handle_slot_action(const httplib::Request& req, httplib::Respon
         error.message = std::move(message);
         write_openai_error(res, error);
     };
-    if (options_.slot_save_path.empty()) {
-        fail(501, "slot_persistence_disabled",
-             "this server was started without --slot-save-path; slot save/restore is disabled");
-        return;
-    }
     ModelRegistry::Lease lease;
     try {
         lease = lease_query_model(req);
@@ -1005,6 +1003,27 @@ void HttpServer::handle_slot_action(const httplib::Request& req, httplib::Respon
     const auto slot = static_cast<std::uint32_t>(parsed);
     const std::string action = req.get_param_value("action");
 
+    // Keep-warm designation touches no slot file, so it does not wait on --slot-save-path.
+    if (action == "warm" || action == "cool") {
+        try {
+            const bool pinned = service.slot_warm(slot, action == "warm");
+            operational_log_.slot_keep_warm(slot, pinned);
+            res.set_content(nlohmann::json{{"id_slot", slot}, {"keep_warm", pinned}}.dump(),
+                            "application/json");
+        } catch (const ninfer::RequestError& busy) {
+            fail(409, "slot_busy", busy.what());
+        } catch (const std::invalid_argument& rejected) {
+            fail(400, "slot_" + action + "_failed", rejected.what());
+        }
+        return;
+    }
+
+    if (options_.slot_save_path.empty()) {
+        fail(501, "slot_persistence_disabled",
+             "this server was started without --slot-save-path; slot save/restore is disabled");
+        return;
+    }
+
     std::string filename;
     std::string if_digest;
     try {
@@ -1028,7 +1047,7 @@ void HttpServer::handle_slot_action(const httplib::Request& req, httplib::Respon
             return;
         }
         if (action != "save" && action != "restore") {
-            fail(400, "invalid_action", "action must be save, restore, or erase");
+            fail(400, "invalid_action", "action must be save, restore, erase, warm, or cool");
             return;
         }
         const std::optional<std::string> sanitized = sanitize_slot_filename(filename);

@@ -13,7 +13,7 @@ Check readiness, inspect slots, monitor usage or suspend a model.
 | `GET /metrics` | Prometheus text with llama.cpp's `--metrics` series plus NInfer's (see [Metrics](#metrics)) |
 | `GET /stats` | the `/v1/load` snapshot plus the ingress peak and every Engine counter since startup (see [Stats](#stats)) |
 | `GET /slots` | per-cell occupancy of the private context cache (see [Slots](#slots)) |
-| `POST /slots/{id}?action=save\|restore\|erase` | save a retained session to a file, restore one, or evict one (see [Slots](#slots)) |
+| `POST /slots/{id}?action=save\|restore\|erase\|warm\|cool` | save a retained session to a file, restore one, evict one, or designate or cool it for `--keep-warm` (see [Slots](#slots)) |
 | `POST /v1/cache/clear` | forget every earlier prompt (see [Clear the cache](#clear-the-cache)) |
 | `POST /shutdown` | the graceful stop with the Ctrl+Break semantics; registered only when `--admin-token` is set, on the main listener (see [Stop the server](https://iamwavecut.github.io/ninfer-all/docs/serving.html#stop-the-server)) |
 | `GET /props` | llama.cpp-shaped server properties: default sampling, context, lanes, modalities (see [Props](#props)) |
@@ -284,7 +284,8 @@ turn reuses the cached prefix. There are `--max-private-continuations` slots. `G
 like llama.cpp's endpoint and reads only published state, so it never waits on the GPU:
 
 ```json
-[{"id": 0, "is_processing": false, "retained": true, "session_digest": "8c3f1e0a7b2d4c19",
+[{"id": 0, "is_processing": false, "retained": true, "keep_warm": false,
+  "session_digest": "8c3f1e0a7b2d4c19",
   "checkpoints": [{"frontier": 1812, "session_digest": "51d0..."},
                   {"frontier": 2409, "session_digest": "e27a90c4d15b3f68"}],
   "n_ctx": 131072, "n_prompt_tokens": 2410, "n_prompt_tokens_cache": 2410, "speculative": true}]
@@ -301,13 +302,27 @@ as top-level `id_slot` and `session_digest`, on the aggregate response and on th
 chunk that carries timings.
 
 With `--slot-save-path DIR`, `POST /slots/{id}?action=...` persists sessions across restarts and
-evictions. Without it the route answers `501 slot_persistence_disabled`.
+evictions. Without it the route answers `501 slot_persistence_disabled` for `save`, `restore` and
+`erase`; `warm` and `cool` touch no file and stay enabled on their own.
 
 | Action | Body | Response |
 |---|---|---|
 | `save` | `{"filename": NAME, "if_digest": DIGEST?}` | `id_slot`, `filename`, `n_saved` tokens, `n_written` bytes, `session_digest`, `timings.save_ms` |
 | `restore` | `{"filename": NAME}` | `id_slot`, `filename`, `n_restored` tokens, `n_read` bytes, `session_digest`, `timings.restore_ms` |
 | `erase` | `{"if_digest": DIGEST?}` | `id_slot`, `n_erased` tokens (0 for an empty slot) |
+| `warm` | — | `id_slot`, `keep_warm`: true |
+| `cool` | — | `id_slot`, `keep_warm`: false |
+
+`warm` designates the slot's retained session for `--keep-warm N`: its warm state is reserved —
+the cache's eviction paths skip it, and admission hands the slot's sequence to no request that
+does not continue that session — until `cool`, an erase or replacement of the slot, or a `warm`
+past the N-th rotates the oldest-ranked designation back to an ordinary entry. The session's own
+turns keep the designation: each admitted turn refreshes its rotation rank, so a designated
+conversation stays warm while undesignated sessions churn around it. Each designation reserves
+one retained device state, which the shared cache pays for first: plan the host RAM and the
+`--expert-cache-mib` carve for N of them. `warm` refuses an empty or in-use slot (400/409) and a
+server started without `--keep-warm` (400); `cool` an unpinned slot is a no-op answering
+`keep_warm: false`. `GET /slots` shows each cell's `keep_warm` state.
 
 `NAME` is 1-128 characters of `[A-Za-z0-9._-]`, may not start or end with a dot, and may not be a
 Windows device name; files live directly in `DIR`. Names are case-insensitive: the server stores and

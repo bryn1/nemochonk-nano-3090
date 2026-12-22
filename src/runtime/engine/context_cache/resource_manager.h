@@ -1608,6 +1608,7 @@ public:
         std::uint64_t id                 = 0;
         std::uint64_t revision           = 0;
         bool active_edge                 = false;
+        bool keep_warm                   = false;
         const ContinuationHandle* handle = nullptr;
     };
 
@@ -1621,6 +1622,7 @@ public:
             .id          = entry.id,
             .revision    = entry.revision,
             .active_edge = entry.summary.active_references != 0 || private_has_active_edge(slot),
+            .keep_warm   = entry.keep_warm_pin,
             .handle      = entry.handle ? &*entry.handle : nullptr,
         };
     }
@@ -1706,22 +1708,29 @@ public:
         slot_release_observer_ = std::move(observer);
     }
 
-    // Keep-warm (MC 13707): finish-published private continuations of up to `slots` most
-    // recently finished sessions are pinned against every eviction, demotion and LRU path;
-    // the (N+1)-th finish rotates the oldest pin back to an ordinary owner. Set once at
-    // startup; 0 (default) leaves every path exactly as it was.
+    // Keep-warm v2 (MC 13707, MC 13719): `slots` bounds the pool of DESIGNATED warm sessions.
+    // The client designates a retained idle session (the /slots warm action below); its private
+    // continuation is pinned against every eviction, demotion and LRU path until the client
+    // cools it, the cell is released with its session, or designating past N rotates the
+    // oldest-ranked designation back to an ordinary owner. A finish only refreshes the rank of
+    // a cell already designated, so undesignated churn completions — the sessions the owner is
+    // not keeping — can neither take a warm slot nor reclaim one: v1's recency ordering, which
+    // any later finish outranked, protected 0/5 idle sessions under churn (MC 13708). Set once
+    // at startup; 0 (default) leaves every path exactly as it was.
     void set_keep_warm_slots(std::uint32_t slots) noexcept { keep_warm_slots_ = slots; }
+    [[nodiscard]] bool keep_warm_active() const noexcept { return keep_warm_slots_ != 0; }
 
-    // Pins a just-published (idle) entry and rotates the oldest older pin back to ordinary
-    // status when the budget is over: the rotation touches pins, never entries or active
-    // conversations. Called from every private publish; a no-op with the option off.
-    void keep_warm_pin_slot(std::uint32_t slot) {
-        if (keep_warm_slots_ == 0 || slot >= catalog_count_) { return; }
-        CatalogEntry& entry = catalog_[slot];
-        if (entry.state != CatalogState::Catalogued || !entry.handle) { return; }
-        // Re-publishing (a continuation consumed into an active turn and finished again, or a
-        // retained source published over) refreshes the pin's rotation rank: the conversation
-        // stays one of the most recently finished N it always was.
+    // Designates or cools one catalogued cell (POST /slots/{id}?action=warm|cool; the caller
+    // holds the Engine's execution mutex and has settled and checked the cell). Designating
+    // the (N+1)-th cell rotates the oldest-ranked pin out: the rotation touches pins, never
+    // entries or active conversations. Returns the cell's new pin state.
+    bool keep_warm_designate(std::uint32_t slot, bool warm) {
+        CatalogEntry& entry = catalog_.at(slot);
+        if (!warm) {
+            entry.keep_warm_pin   = false;
+            entry.keep_warm_order = 0;
+            return false;
+        }
         entry.keep_warm_pin   = true;
         entry.keep_warm_order = ++keep_warm_seq_;
         for (;;) {
@@ -1737,10 +1746,23 @@ public:
                     oldest_order = other.keep_warm_order;
                 }
             }
-            if (pinned <= keep_warm_slots_ || oldest == slot) { return; }
+            if (pinned <= keep_warm_slots_ || oldest == slot) { return true; }
             catalog_[oldest].keep_warm_pin   = false;
             catalog_[oldest].keep_warm_order = 0;
         }
+    }
+
+    // The finish hook, called from every private publish: a designated cell republished after
+    // one of its own turns (consumed into an active turn and finished again, or a retained
+    // source published over) refreshes its rotation rank and keeps its warm standing. Any other
+    // finish — ordinary churn — is untouched. A no-op with the option off.
+    void keep_warm_pin_slot(std::uint32_t slot) {
+        if (keep_warm_slots_ == 0 || slot >= catalog_count_) { return; }
+        CatalogEntry& entry = catalog_[slot];
+        if (entry.state != CatalogState::Catalogued || !entry.handle || !entry.keep_warm_pin) {
+            return;
+        }
+        entry.keep_warm_order = ++keep_warm_seq_;
     }
 
     void clear_after_program_cleanup() noexcept {
@@ -1814,11 +1836,13 @@ private:
         // continuation even clears the consumed source's history), so without this stamp every
         // conversation that is being continued normally would rank as the oldest owner.
         std::uint64_t last_touch_epoch = 0;
-        // Keep-warm (MC 13707): the entry's conversation finished and --keep-warm asked the
-        // Engine to keep it warm. The plan gather, the idle-owner pick, the stale-resident
-        // sweep and the private release guard all treat the pin like a graft's explicit
-        // credit: no eviction, demotion or LRU path drops the entry. The oldest pin rotates
-        // out when a newer session finishes. Meaningful only while Catalogued.
+        // Keep-warm v2 (MC 13707, MC 13719): a client designated this cell's session warm
+        // (POST /slots/{id}?action=warm) while --keep-warm asks the Engine to keep it. The plan
+        // gather, the idle-owner pick, the stale-resident sweep and the private release guard
+        // all treat the pin like a graft's explicit credit: no eviction, demotion or LRU path
+        // drops the entry. A designation past the budget rotates the oldest-ranked one out, a
+        // cool or a release of the cell's session clears it, and the cell's own finishes
+        // refresh its rank. Meaningful only while Catalogued.
         bool keep_warm_pin    = false;
         std::uint64_t keep_warm_order = 0;
     };

@@ -272,10 +272,17 @@ struct ContextCacheOptions {
     HybridPrefixCacheOptions hybrid;
     // Extra Device checkpoint StateImage slots H. Total Device StateImage capacity is C + H.
     std::optional<std::uint32_t> device_state_slots;
-    // Keep-warm: pin the device states of up to N most recently finished sessions' private
-    // continuations with the credit grafts use, so no eviction, demotion or LRU path can drop
-    // them; the oldest pin rotates out when the (N+1)-th session finishes. Default 0 = off:
-    // every cache path behaves exactly as if the option were absent.
+    // Keep-warm v2 (MC 13719): the client designates up to N retained idle sessions warm
+    // through POST /slots/{id}?action=warm (cool releases one). A designated session's state is
+    // reserved against the cache's eviction paths, and admission hands its slot to no request
+    // that does not continue that session, until the client cools it, its cell is released or
+    // replaced, or a designation past N rotates the oldest-ranked one out (a slot's own turns
+    // refresh its rank). Undesignated churn completions never enter the warm pool nor take from
+    // it: v1's finish-driven recency ordering, which any later finish outranked, protected 0/5
+    // idle sessions under churn (MC 13708) — and ran on the context-cache catalog only, not on
+    // the per-sequence cores' admission, which is what v2 closes for those families too.
+    // Default 0 = off: every cache and admission path behaves exactly as if the option were
+    // absent.
     std::uint32_t keep_warm = 0;
     // Legacy mode, Qwen3.5-core models: min(C,8) more Device StateImages, outside the catalog,
     // keep the state at the token where a stop string's match began, so a turn that the stop

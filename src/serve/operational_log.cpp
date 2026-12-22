@@ -531,6 +531,12 @@ void OperationalLog::slot_erased(std::uint32_t slot, std::uint32_t tokens) const
                       std::to_string(tokens) + " tokens"});
 }
 
+void OperationalLog::slot_keep_warm(std::uint32_t slot, bool pinned) const {
+    write({.severity = OperationalSeverity::Info,
+           .message  = std::string("slot keep-warm | slot ") + std::to_string(slot) + " | " +
+                      (pinned ? "pinned" : "released")});
+}
+
 void OperationalLog::cache_cleared(std::string_view model) const {
     write({.severity = OperationalSeverity::Info,
            .message  = "context cache cleared | " + product::format_pretty_text(model)});
@@ -713,6 +719,11 @@ void OperationalLog::engine_capacity(const GenerationService& service) const {
             cache.automatic_long_anchors ? " automatic" : "");
         if (cache.keep_warm != 0) {
             logger_->info("keep-warm: {} slots", cache.keep_warm);
+            if (cache.keep_warm > 2) {
+                logger_->warn("keep-warm: each designated session costs one retained device "
+                              "state; plan the host RAM and the expert-cache carve for {}",
+                              cache.keep_warm);
+            }
         }
         if (memory.host_cache_budget_bytes != 0) {
             // Both unit costs and the count the budget bought, so an operator can check the split

@@ -243,6 +243,11 @@ public:
                                            const std::string& expected_digest = {});
     [[nodiscard]] SlotRestoreResult restore_slot(std::uint32_t slot, const std::string& path);
     std::uint32_t erase_slot(std::uint32_t slot, const std::string& expected_digest = {});
+    // Keep-warm: designates (warm) or cools (cool) one retained slot's session, pinning its
+    // device state against cache eviction while --keep-warm N is on. Refuses a cell with no
+    // retained session or a slot operation's Overloaded; cooling an unpinned cell is a no-op.
+    // Returns the cell's new pinned state.
+    bool set_slot_warm(std::uint32_t slot, bool warm);
     // Forgets every earlier prompt: the sessions, checkpoints and cached prefixes of the context
     // cache, on the devices, in host memory and in its disk tier, and the prepared images of the
     // media cache. Session slot files stay. Raises RequestError(Overloaded) while a request runs;

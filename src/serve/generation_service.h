@@ -245,6 +245,7 @@ public:
     std::uint32_t slot_erase(std::uint32_t slot, const std::string& expected_digest) {
         return engine_->erase_slot(slot, expected_digest);
     }
+    bool slot_warm(std::uint32_t slot, bool warm) { return engine_->set_slot_warm(slot, warm); }
 
     // Forgets every earlier prompt: the Engine's context cache and the answers of repeated reads.
     void clear_cache() {

@@ -1919,6 +1919,26 @@ std::uint32_t Engine::erase_slot(std::uint32_t slot, const std::string& expected
         [&](const std::string& bound_path) { impl_->spill_guard.claim(bound_path); });
 }
 
+bool Engine::set_slot_warm(std::uint32_t slot, bool warm) {
+    if (impl_ == nullptr) { throw std::logic_error("Engine is moved from"); }
+    std::scoped_lock io(impl_->slot_io_mutex);
+    bool pinned = false;
+    // Keep-warm pins private catalog cells of the context-cache resource manager: the
+    // EngineCore families (the catalog core and its own-core model-family instances) have
+    // one; a family whose core keeps its cache elsewhere refuses.
+    if (impl_->with_own_core([&](auto& core) {
+            if constexpr (requires { core.set_slot_warm(slot, warm); }) {
+                pinned = core.set_slot_warm(slot, warm);
+            } else {
+                throw std::invalid_argument(
+                    "this model family keeps no context-cache catalog to designate");
+            }
+        })) {
+        return pinned;
+    }
+    return impl_->generation_core().set_slot_warm(slot, warm);
+}
+
 void Engine::clear_context_cache() {
     if (impl_ == nullptr) { throw std::logic_error("Engine is moved from"); }
     std::scoped_lock io(impl_->slot_io_mutex);

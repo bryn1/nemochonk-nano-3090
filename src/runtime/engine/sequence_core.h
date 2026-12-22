@@ -66,6 +66,10 @@ public:
     [[nodiscard]] std::pair<std::uint32_t, std::string>
     restore_slot(std::uint32_t slot, std::span<const std::uint8_t> record);
     std::uint32_t erase_slot(std::uint32_t slot, const std::string& expected_digest);
+    // Keep-warm v2 (MC 13719): designate or cool one slot's retained session. A designated idle
+    // session keeps its sequence against admission by any request that does not continue it,
+    // until cooled, erased, replaced, or rotated out by a designation past --keep-warm N.
+    bool set_slot_warm(std::uint32_t slot, bool warm);
     void clear_context_cache();
     [[nodiscard]] std::vector<SlotState> slot_states() const;
 

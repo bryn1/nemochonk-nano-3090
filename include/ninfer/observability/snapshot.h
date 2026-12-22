@@ -288,6 +288,8 @@ struct SlotState {
     bool processing = false;
     // The cell holds a retained session.
     bool retained = false;
+    // The retained session is designated keep-warm: pinned against eviction (--keep-warm N).
+    bool keep_warm = false;
     // Retained: the session depth. Processing: the request's prompt tokens.
     std::uint32_t prompt_tokens = 0;
     // Retained: the session depth. Processing: the prompt tokens reused from the cache.

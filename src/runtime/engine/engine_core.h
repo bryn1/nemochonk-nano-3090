@@ -655,6 +655,30 @@ public:
         return tokens;
     }
 
+    // Keep-warm v2 (MC 13719): designates or cools one retained session's device state against
+    // cache eviction. The cell must hold a settled catalogued session; --keep-warm N must be
+    // on. The designation rides on the cell: the conversation's own finishes refresh its
+    // rotation rank, and it ends when the client cools the cell, the cell is released with its
+    // session or erased, or a designation past N rotates the oldest-ranked one out. Refuses
+    // (Overloaded) while the cell or the catalog is in use, as the other slot operations do.
+    // Returns the cell's new pin state.
+    [[nodiscard]] bool set_slot_warm(std::uint32_t slot, bool warm) {
+        std::scoped_lock lock(execution_mutex_);
+        const DeviceWaitWatch watched(device_, "Engine caller");
+        ensure_resident_locked();
+        require_settled_slot(slot);
+        const auto view = resources_.catalog_slot(slot);
+        if (view.state != ResourceManagement::CatalogState::Catalogued || view.handle == nullptr) {
+            throw std::invalid_argument("slot holds no retained session");
+        }
+        if (warm && !resources_.keep_warm_active()) {
+            throw std::invalid_argument("keep-warm is off; start with --keep-warm N to enable it");
+        }
+        const bool pinned = resources_.keep_warm_designate(slot, warm);
+        publish_runtime_stats();
+        return pinned;
+    }
+
     // Forgets every earlier prompt: retained sessions, checkpoints, shared prefixes and cached
     // blocks on the devices, in host memory and in the disk tier. The startup's grafts come back as
     // startup installed them, and a file that a session was bound to stays as it is (`claim`, as in
@@ -1136,6 +1160,7 @@ private:
             }
             SlotState& state     = out[slot];
             state.retained       = true;
+            state.keep_warm      = view.keep_warm;
             state.prompt_tokens  = cache.depth;
             state.cached_tokens  = cache.depth;
             state.session_digest = cache.digest;

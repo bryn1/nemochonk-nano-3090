@@ -206,6 +206,14 @@ struct SequenceCore<Instance>::Impl {
         PrefixReusePath anchor_path = PrefixReusePath::PrivateTurnClosure;
         std::uint64_t last_used = 0;
         bool disposable         = false; // its last request's
+        // Keep-warm v2 (MC 13719): a client designated this slot's retained session warm
+        // (POST /slots/{id}?action=warm). While it holds a session, admit() gives the sequence
+        // to no request that does not continue that session, so the session keeps its live
+        // device state through any churn. Cooling, an erase, or a designation past
+        // --keep-warm N clears it. The stamp orders designations for that rotation; the
+        // slot's own admitted turns refresh it.
+        bool keep_warm      = false;
+        std::uint64_t keep_warm_stamp = 0;
     };
 
     struct SampleRow {
@@ -263,6 +271,10 @@ struct SequenceCore<Instance>::Impl {
 
     std::vector<Slot> slots;
     std::uint64_t use_clock                 = 0;
+    // --keep-warm N (MC 13719): the bound on designated warm slots; 0 (default) off. Written
+    // once at startup; the stamps and the rotation counter advance only on the worker.
+    std::uint32_t keep_warm_slots           = 0;
+    std::uint64_t keep_warm_clock           = 0;
 
     // The context cache past the sequences (context_image_store.h): images of the prefixes they
     // give up (the state a turn closed at, and where a sequence ended), of shared prefixes and of
@@ -342,6 +354,7 @@ struct SequenceCore<Instance>::Impl {
             mtp_controller.emplace();
             mtp_controller->reset(model_drafts, 1);
         }
+        keep_warm_slots = options.context_cache.keep_warm;
         if (reuse_prefixes) {
             // The host tier's budget, sized here once the weights are loaded when it is
             // automatic, and pinned now in whole pages.
@@ -970,6 +983,8 @@ struct SequenceCore<Instance>::Impl {
     static void forget(Slot& slot) {
         slot.fed.clear();
         slot.anchor.clear();
+        slot.keep_warm       = false;
+        slot.keep_warm_stamp = 0;
     }
 
     // The reuse path of an anchor at the request's anchor_at: its turn closure before the prompt's
@@ -995,6 +1010,14 @@ struct SequenceCore<Instance>::Impl {
                 if (pending.empty()) { return moved; }
                 for (std::uint32_t s = 0; s < slots.size(); ++s) {
                     if (slots[s].request) { continue; }
+                    // Keep-warm v2 (MC 13719): a designated slot keeps its sequence. Only a
+                    // prompt that continues the whole retained session (its next turn) may take
+                    // the sequence, so an idle designated session stays warm through churn that
+                    // would otherwise retire it and reset the sequence.
+                    if (slots[s].keep_warm && !slots[s].fed.empty() &&
+                        reuse(slots[s], *pending.front()) < slots[s].fed.size()) {
+                        continue;
+                    }
                     if (!best) {
                         best = s;
                         continue;
@@ -1088,12 +1111,17 @@ struct SequenceCore<Instance>::Impl {
             executor.reset(s);
             slot.fed.clear();
             slot.anchor.clear();
+            // The session its designation rode on is gone: the designation is void.
+            slot.keep_warm       = false;
+            slot.keep_warm_stamp = 0;
         }
         if constexpr (requires { executor.set_media(s, models::qwen3_5::PreparedPromptAccess::view(r.prompt)); }) {
             executor.set_media(s, models::qwen3_5::PreparedPromptAccess::view(r.prompt));
         }
         slot.request    = request;
         slot.last_used  = ++use_clock;
+        // The slot's own turn keeps its warm standing: refresh the rotation rank (MC 13719).
+        if (slot.keep_warm) { slot.keep_warm_stamp = ++keep_warm_clock; }
         slot.disposable = r.disposable;
         r.reused = r.prefilled = reused;
         r.seen_publication = store.publication();
@@ -2906,6 +2934,13 @@ template<class Instance>
 std::uint32_t SequenceCore<Instance>::erase_slot(std::uint32_t slot, const std::string& expected_digest) {
     return impl_->session.tasks.run(impl_->queue_mutex, impl_->queue_cv, [&] {
         return erase_slot_session(*impl_, slot, expected_digest);
+    });
+}
+
+template<class Instance>
+bool SequenceCore<Instance>::set_slot_warm(std::uint32_t slot, bool warm) {
+    return impl_->session.tasks.run(impl_->queue_mutex, impl_->queue_cv, [&] {
+        return set_slot_warm_session(*impl_, slot, warm);
     });
 }
 

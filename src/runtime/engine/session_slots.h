@@ -192,6 +192,7 @@ void publish_slot_states(Impl& impl) {
             }
         }
         state.retained       = true;
+        if constexpr (requires { slot.keep_warm; }) { state.keep_warm = slot.keep_warm; }
         state.prompt_tokens  = static_cast<std::uint32_t>(slot.fed.size());
         state.cached_tokens  = state.prompt_tokens;
         state.session_digest = digests.session;
@@ -280,6 +281,51 @@ std::uint32_t erase_slot_session(Impl& impl, std::uint32_t slot, std::string_vie
     impl.clear_session(slot);
     publish_slot_states(impl);
     return tokens;
+}
+
+// Designates or cools one slot's retained session for keep-warm v2 (MC 13719): while a
+// designated slot holds its session, admission gives its sequence to no request that does not
+// continue that session, so the session keeps its live device state through churn. The
+// designation ends when the client cools the slot, its session is erased or replaced, or a
+// designation past --keep-warm N rotates the oldest-ranked one (a slot's own turns refresh
+// its rank) back to ordinary status. Refuses an empty slot, a slot processing a request, and
+// any warm request while the option is off. On the worker. Returns the slot's new pin state.
+template <class Impl>
+bool set_slot_warm_session(Impl& impl, std::uint32_t slot, bool warm) {
+    session_slots::require_settled(impl, slot);
+    auto& state = impl.slots[slot];
+    if (warm && impl.keep_warm_slots == 0) {
+        throw std::invalid_argument("keep-warm is off; start with --keep-warm N to enable it");
+    }
+    if (warm && state.fed.empty()) {
+        throw std::invalid_argument("slot holds no retained session");
+    }
+    if (!warm) {
+        state.keep_warm       = false;
+        state.keep_warm_stamp = 0;
+        publish_slot_states(impl);
+        return false;
+    }
+    state.keep_warm       = true;
+    state.keep_warm_stamp = ++impl.keep_warm_clock;
+    for (;;) {
+        std::uint32_t pinned = 0;
+        std::uint32_t oldest = ~0U;
+        std::uint64_t oldest_stamp = 0;
+        for (std::size_t s = 0; s < impl.slots.size(); ++s) {
+            if (!impl.slots[s].keep_warm) { continue; }
+            ++pinned;
+            if (oldest == ~0U || impl.slots[s].keep_warm_stamp < oldest_stamp) {
+                oldest      = static_cast<std::uint32_t>(s);
+                oldest_stamp = impl.slots[s].keep_warm_stamp;
+            }
+        }
+        if (pinned <= impl.keep_warm_slots || oldest == slot) { break; }
+        impl.slots[oldest].keep_warm       = false;
+        impl.slots[oldest].keep_warm_stamp = 0;
+    }
+    publish_slot_states(impl);
+    return true;
 }
 
 // Forgets every earlier prompt: the sequences' sessions and the store's images, their files too; on
